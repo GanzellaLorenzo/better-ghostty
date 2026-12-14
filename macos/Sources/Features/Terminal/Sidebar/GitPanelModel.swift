@@ -38,7 +38,25 @@ final class GitPanelModel: ObservableObject {
     var pwd: String? {
         didSet {
             guard pwd != oldValue else { return }
-            Task { await refresh() }
+            if isActive {
+                Task { await refresh() }
+            }
+        }
+    }
+
+    /// Pauses periodic git polling and FSEvents watching when this tab is hidden
+    /// in the background so inactive tabs consume zero git/disk CPU.
+    var isActive: Bool = true {
+        didSet {
+            guard isActive != oldValue else { return }
+            if isActive {
+                if pwd != nil {
+                    Task { await refresh() }
+                }
+            } else {
+                watcher?.stop()
+                watcher = nil
+            }
         }
     }
 
@@ -51,12 +69,23 @@ final class GitPanelModel: ObservableObject {
         // FSEvents on the repo root drives refreshes; this timer is only a
         // fallback for changes FSEvents can't see (e.g. network volumes).
         timer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in await self?.refresh() }
+            Task { @MainActor [weak self] in
+                guard let self, self.isActive else { return }
+                await self.refresh()
+            }
         }
     }
 
     deinit {
         timer?.invalidate()
+        watcher?.stop()
+    }
+
+    func invalidate() {
+        timer?.invalidate()
+        timer = nil
+        watcher?.stop()
+        watcher = nil
     }
 
     // MARK: - Refresh
@@ -77,7 +106,7 @@ final class GitPanelModel: ObservableObject {
     }
 
     private func refreshOnce() async {
-        guard let pwd, let root = Self.findRepoRoot(from: pwd) else {
+        guard isActive, let pwd, let root = Self.findRepoRoot(from: pwd) else {
             clearState()
             return
         }
@@ -111,6 +140,7 @@ final class GitPanelModel: ObservableObject {
     }
 
     private func clearState() {
+        watcher?.stop()
         watcher = nil
         setIfChanged(\.repoRoot, nil)
         setIfChanged(\.branch, nil)
@@ -136,8 +166,12 @@ final class GitPanelModel: ObservableObject {
     /// the working tree and .git both land here; FSEvents coalesces bursts.
     private func startWatching(_ root: String) {
         guard watcher?.path != root else { return }
+        watcher?.stop()
         watcher = DirectoryWatcher(path: root) { [weak self] in
-            Task { @MainActor [weak self] in await self?.refresh() }
+            Task { @MainActor [weak self] in
+                guard let self, self.isActive else { return }
+                await self.refresh()
+            }
         }
     }
 
@@ -408,6 +442,18 @@ final class GitPanelModel: ObservableObject {
 /// The FSEvents latency parameter coalesces bursts (e.g. a checkout touching
 /// hundreds of files) into a single callback.
 private final class DirectoryWatcher {
+    private final class CallbackBox {
+        weak var owner: DirectoryWatcher?
+        init(owner: DirectoryWatcher) {
+            self.owner = owner
+        }
+    }
+
+    private static let watchQueue = DispatchQueue(
+        label: "com.betterghostty.gitwatcher",
+        qos: .utility
+    )
+
     let path: String
     private var stream: FSEventStreamRef?
     private let onChange: () -> Void
@@ -416,32 +462,48 @@ private final class DirectoryWatcher {
         self.path = path
         self.onChange = onChange
 
-        var context = FSEventStreamContext()
-        context.info = Unmanaged.passUnretained(self).toOpaque()
+        let box = CallbackBox(owner: self)
+        var context = FSEventStreamContext(
+            version: 0,
+            info: Unmanaged.passRetained(box).toOpaque(),
+            retain: nil,
+            release: { info in
+                guard let info else { return }
+                Unmanaged<CallbackBox>.fromOpaque(info).release()
+            },
+            copyDescription: nil
+        )
         guard let stream = FSEventStreamCreate(
             kCFAllocatorDefault,
             { _, info, _, _, _, _ in
                 guard let info else { return }
-                Unmanaged<DirectoryWatcher>.fromOpaque(info)
-                    .takeUnretainedValue().onChange()
+                let box = Unmanaged<CallbackBox>.fromOpaque(info).takeUnretainedValue()
+                box.owner?.onChange()
             },
             &context,
             [path] as CFArray,
             FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
             0.3,  // seconds of coalescing before events are delivered
             FSEventStreamCreateFlags(kFSEventStreamCreateFlagNoDefer)
-        ) else { return nil }
+        ) else {
+            Unmanaged<CallbackBox>.fromOpaque(context.info!).release()
+            return nil
+        }
 
         self.stream = stream
-        FSEventStreamSetDispatchQueue(stream, DispatchQueue.global(qos: .utility))
+        FSEventStreamSetDispatchQueue(stream, Self.watchQueue)
         FSEventStreamStart(stream)
     }
 
+    func stop() {
+        guard let stream else { return }
+        self.stream = nil
+        FSEventStreamStop(stream)
+        FSEventStreamInvalidate(stream)
+        FSEventStreamRelease(stream)
+    }
+
     deinit {
-        if let stream {
-            FSEventStreamStop(stream)
-            FSEventStreamInvalidate(stream)
-            FSEventStreamRelease(stream)
-        }
+        stop()
     }
 }

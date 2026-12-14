@@ -182,22 +182,38 @@ class SidebarTabManager: ObservableObject {
 
     // MARK: - Git Branch
 
+    private static var gitBranchCache: [String: (branch: String?, updatedAt: Date)] = [:]
+    private static let gitBranchCacheTTL: TimeInterval = 3.0
+
     /// Read the git branch from .git/HEAD in the given directory.
-    /// Walks up to find the repo root (supports subdirectories).
+    /// Walks up to find the repo root (supports subdirectories), cached briefly
+    /// to avoid repeated filesystem walks on every 0.5s refresh tick.
     static func gitBranch(at pwd: String) -> String? {
+        let now = Date()
+        if let cached = gitBranchCache[pwd],
+           now.timeIntervalSince(cached.updatedAt) < gitBranchCacheTTL {
+            return cached.branch
+        }
+
         var dir = pwd
-        while dir != "/" {
+        var resolved: String?
+        while dir != "/" && !dir.isEmpty {
             let headPath = (dir as NSString).appendingPathComponent(".git/HEAD")
             if let contents = try? String(contentsOfFile: headPath, encoding: .utf8) {
                 let prefix = "ref: refs/heads/"
                 if contents.hasPrefix(prefix) {
-                    return contents.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines)
+                    resolved = contents.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines)
                 }
-                return nil // detached HEAD
+                break
             }
             dir = (dir as NSString).deletingLastPathComponent
         }
-        return nil
+
+        if gitBranchCache.count >= 64 {
+            gitBranchCache.removeAll(keepingCapacity: true)
+        }
+        gitBranchCache[pwd] = (resolved, now)
+        return resolved
     }
 
     // MARK: - Refresh
@@ -211,6 +227,9 @@ class SidebarTabManager: ObservableObject {
         } else {
             tabWindows = [window]
         }
+
+        let liveWindowIDs = Set(tabWindows.map(ObjectIdentifier.init))
+        attentionWindows.formIntersection(liveWindowIDs)
 
         let selectedWindow = window.tabGroup?.selectedWindow ?? window
         let metadataStore = TabMetadataStore.shared
@@ -255,6 +274,10 @@ class SidebarTabManager: ObservableObject {
     }
 
     // MARK: - Tab Actions
+
+    func newTab() {
+        (window?.windowController as? TerminalController)?.newTab(nil)
+    }
 
     func selectTab(_ tab: TabItem) {
         guard let w = tab.window else { return }

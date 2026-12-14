@@ -112,26 +112,52 @@ struct SidebarView: View {
 
             Spacer(minLength: 4)
 
-            if tabManager.tabs.count > 1 {
-                Button {
-                    if let target = tabManager.tabs.first(where: { $0.isSelected }) ?? tabManager.tabs.first {
-                        tabManager.hibernateOtherTabs(target)
-                    }
-                } label: {
-                    Image(systemName: "moon.zzz")
-                        .font(.system(size: 11))
-                        .foregroundColor(theme.secondaryText)
-                }
-                .buttonStyle(.plain)
-                .help("Hibernate other tabs (0% CPU/RAM)")
+            Button {
+                tabManager.newTab()
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(theme.secondaryText)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .help("New Tab")
+
+            Button {
+                if let target = tabManager.tabs.first(where: { $0.isSelected }) ?? tabManager.tabs.first {
+                    tabManager.hibernateOtherTabs(target)
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "moon.zzz")
+                        .font(.system(size: 10))
+                    Text("Sleep")
+                        .font(.system(size: 10, weight: .medium))
+                }
+                .foregroundColor(tabManager.tabs.count > 1 ? theme.foreground : theme.secondaryText)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(theme.secondaryText.opacity(tabManager.tabs.count > 1 ? 0.16 : 0.07))
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+            }
+            .buttonStyle(.plain)
+            .disabled(tabManager.tabs.count <= 1)
+            .opacity(tabManager.tabs.count > 1 ? 1.0 : 0.45)
+            .help(tabManager.tabs.count > 1 ? "Hibernate all other tabs (0% CPU/RAM)" : "Open another tab to hibernate idle tabs")
 
             Menu {
                 autoHibernateMenuItems
             } label: {
-                Image(systemName: "timer")
-                    .font(.system(size: 11))
-                    .foregroundColor(autoHibernateMinutes > 0 ? theme.attentionColor : theme.secondaryText)
+                HStack(spacing: 2) {
+                    Image(systemName: "timer")
+                        .font(.system(size: 11))
+                    if autoHibernateMinutes > 0 {
+                        Text("\(autoHibernateMinutes)m")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                }
+                .foregroundColor(autoHibernateMinutes > 0 ? theme.attentionColor : theme.secondaryText)
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
@@ -176,12 +202,9 @@ struct SidebarView: View {
                         showCardBorder: showCardBorder,
                         dimInactive: dimInactiveColors,
                         canHibernate: tabManager.tabs.count > 1,
+                        onSelect: { tabManager.selectTab(tab) },
                         onHibernate: { tabManager.hibernateTab(tab) }
                     )
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            tabManager.selectTab(tab)
-                        }
                         .background(rowFrameReporter(tab.id))
                         .offset(y: offsetY(for: tab.id))
                         .opacity(isDetached(tab.id) ? 0.35 : 1.0)
@@ -338,12 +361,9 @@ struct SidebarView: View {
                         theme: theme,
                         fields: fields,
                         showCardBorder: showCardBorder,
+                        onWake: { tabManager.wakeHibernatedTab(hibernated) },
                         onDiscard: { tabManager.discardHibernatedTab(hibernated) }
                     )
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        tabManager.wakeHibernatedTab(hibernated)
-                    }
                     .contextMenu {
                         Button("Wake Tab") {
                             tabManager.wakeHibernatedTab(hibernated)
@@ -594,10 +614,12 @@ private struct SidebarTabCard: View {
     var showCardBorder: Bool = true
     var dimInactive: Bool = false
     var canHibernate: Bool = false
+    var onSelect: () -> Void = {}
     var onHibernate: () -> Void = {}
 
     @State private var hoverDirectory = false
     @State private var isHoveringCard = false
+    @State private var isHoveringHibernate = false
 
     private static let cardRadius: CGFloat = 8
 
@@ -619,122 +641,137 @@ private struct SidebarTabCard: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            // Left color accent strip — uses UnevenRoundedRectangle so it
-            // follows the card's left-side rounding while staying flat on the right.
-            UnevenRoundedRectangle(
-                topLeadingRadius: Self.cardRadius,
-                bottomLeadingRadius: Self.cardRadius,
-                bottomTrailingRadius: 0,
-                topTrailingRadius: 0
-            )
-            .fill(accentColor)
-            .frame(width: 5)
+            // Left color accent strip + main clickable selection region
+            HStack(spacing: 0) {
+                UnevenRoundedRectangle(
+                    topLeadingRadius: Self.cardRadius,
+                    bottomLeadingRadius: Self.cardRadius,
+                    bottomTrailingRadius: 0,
+                    topTrailingRadius: 0
+                )
+                .fill(accentColor)
+                .frame(width: 5)
 
-            VStack(alignment: .leading, spacing: 4) {
-                // Title (always shown — attention dot lives here)
-                if fields.contains(.title) {
-                    HStack(spacing: 6) {
-                        if tab.isPinned {
-                            Image(systemName: "pin.fill")
-                                .font(.system(size: 8))
-                                .foregroundColor(theme.secondaryText)
-                        }
-
-                        Text(tab.displayTitle)
-                            .font(.system(size: 12, weight: tab.isSelected ? .semibold : .regular))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .foregroundColor(tab.isSelected ? theme.foreground : theme.secondaryText)
-
-                        Spacer(minLength: 4)
-
-                        if tab.paneCount > 1 {
-                            PaneCountBadge(count: tab.paneCount, color: theme.secondaryText)
-                        }
-
-                        if isHoveringCard && canHibernate {
-                            Button(action: onHibernate) {
-                                Image(systemName: "moon.zzz")
-                                    .font(.system(size: 10))
+                VStack(alignment: .leading, spacing: 4) {
+                    // Title (always shown — attention dot lives here)
+                    if fields.contains(.title) {
+                        HStack(spacing: 6) {
+                            if tab.isPinned {
+                                Image(systemName: "pin.fill")
+                                    .font(.system(size: 8))
                                     .foregroundColor(theme.secondaryText)
                             }
-                            .buttonStyle(.plain)
-                            .help("Hibernate tab (0% CPU/RAM)")
-                        }
 
-                        if tab.needsAttention {
-                            Circle()
-                                .fill(theme.attentionColor)
-                                .frame(width: 8, height: 8)
-                        }
-                    }
-                }
+                            Text(tab.displayTitle)
+                                .font(.system(size: 12, weight: tab.isSelected ? .semibold : .regular))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .foregroundColor(tab.isSelected ? theme.foreground : theme.secondaryText)
 
-                // Directory name
-                if fields.contains(.directory), let dir = tab.directoryName {
-                    HStack(spacing: 4) {
-                        Image(systemName: "folder")
-                            .font(.system(size: 9))
-                            .foregroundColor(theme.secondaryText)
-                        Text(dir)
-                            .font(.system(size: 10))
-                            .foregroundColor(theme.secondaryText)
-                            .underline(hoverDirectory)
-                            .lineLimit(1)
-                    }
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        guard let pwd = tab.pwd else { return }
-                        NSWorkspace.shared.open(URL(fileURLWithPath: pwd, isDirectory: true))
-                    }
-                    .help(tab.pwd.map { "Open \($0) in Finder" } ?? "")
-                    .onHover { hovering in
-                        hoverDirectory = hovering
-                        if hovering {
-                            NSCursor.pointingHand.push()
-                        } else {
-                            NSCursor.pop()
+                            Spacer(minLength: 4)
+
+                            if tab.paneCount > 1 {
+                                PaneCountBadge(count: tab.paneCount, color: theme.secondaryText)
+                            }
+
+                            if tab.needsAttention {
+                                Circle()
+                                    .fill(theme.attentionColor)
+                                    .frame(width: 8, height: 8)
+                            }
                         }
                     }
-                    .onDisappear {
-                        // Balance the cursor stack if we vanish while hovered.
-                        if hoverDirectory { NSCursor.pop() }
-                    }
-                }
 
-                // Git branch
-                if fields.contains(.gitBranch), let branch = tab.gitBranch {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.system(size: 9))
-                            .foregroundColor(theme.secondaryText)
-                        Text(branch)
-                            .font(.system(size: 10))
-                            .foregroundColor(theme.secondaryText)
-                            .lineLimit(1)
-                    }
-                }
-
-                // Status entries
-                if fields.contains(.status), !tab.statusEntries.isEmpty {
-                    ForEach(tab.statusEntries, id: \.key) { entry in
+                    // Directory name
+                    if fields.contains(.directory), let dir = tab.directoryName {
                         HStack(spacing: 4) {
-                            if let icon = entry.icon {
-                                Image(systemName: icon)
-                                    .font(.system(size: 9))
-                                    .foregroundColor(theme.secondaryText)
+                            Image(systemName: "folder")
+                                .font(.system(size: 9))
+                                .foregroundColor(theme.secondaryText)
+                            Text(dir)
+                                .font(.system(size: 10))
+                                .foregroundColor(theme.secondaryText)
+                                .underline(hoverDirectory)
+                                .lineLimit(1)
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            guard let pwd = tab.pwd else { return }
+                            NSWorkspace.shared.open(URL(fileURLWithPath: pwd, isDirectory: true))
+                        }
+                        .help(tab.pwd.map { "Open \($0) in Finder" } ?? "")
+                        .onHover { hovering in
+                            hoverDirectory = hovering
+                            if hovering {
+                                NSCursor.pointingHand.push()
+                            } else {
+                                NSCursor.pop()
                             }
-                            Text(entry.value)
+                        }
+                        .onDisappear {
+                            // Balance the cursor stack if we vanish while hovered.
+                            if hoverDirectory { NSCursor.pop() }
+                        }
+                    }
+
+                    // Git branch
+                    if fields.contains(.gitBranch), let branch = tab.gitBranch {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.triangle.branch")
+                                .font(.system(size: 9))
+                                .foregroundColor(theme.secondaryText)
+                            Text(branch)
                                 .font(.system(size: 10))
                                 .foregroundColor(theme.secondaryText)
                                 .lineLimit(1)
                         }
                     }
+
+                    // Status entries
+                    if fields.contains(.status), !tab.statusEntries.isEmpty {
+                        ForEach(tab.statusEntries, id: \.key) { entry in
+                            HStack(spacing: 4) {
+                                if let icon = entry.icon {
+                                    Image(systemName: icon)
+                                        .font(.system(size: 9))
+                                        .foregroundColor(theme.secondaryText)
+                                }
+                                Text(entry.value)
+                                    .font(.system(size: 10))
+                                    .foregroundColor(theme.secondaryText)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
                 }
+                .padding(.vertical, 8)
+                .padding(.leading, 8)
+                .padding(.trailing, 4)
             }
-            .padding(.vertical, 8)
-            .padding(.leading, 8)
-            .padding(.trailing, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                onSelect()
+            }
+
+            // Always-visible direct hibernate button outside the selection tap gesture.
+            Button(action: onHibernate) {
+                Image(systemName: "moon.zzz")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(isHoveringHibernate && canHibernate ? theme.foreground : theme.secondaryText)
+                    .frame(width: 24, height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5)
+                            .fill(isHoveringHibernate && canHibernate ? theme.secondaryText.opacity(0.22) : Color.clear)
+                    )
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canHibernate)
+            .opacity(canHibernate ? (isHoveringCard || isHoveringHibernate ? 1.0 : 0.6) : 0.22)
+            .padding(.trailing, 6)
+            .onHover { isHoveringHibernate = $0 }
+            .help(canHibernate ? "Hibernate tab (0% CPU/RAM)" : "Open another tab to hibernate this one")
         }
         .clipShape(RoundedRectangle(cornerRadius: Self.cardRadius))
         .background(
@@ -783,9 +820,11 @@ private struct SidebarHibernatedCard: View {
     let theme: SidebarTheme
     let fields: Set<SidebarField>
     var showCardBorder: Bool = true
+    var onWake: () -> Void
     var onDiscard: () -> Void
 
     @State private var isHovering = false
+    @State private var isHoveringDiscard = false
 
     private static let cardRadius: CGFloat = 8
 
@@ -802,75 +841,89 @@ private struct SidebarHibernatedCard: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            UnevenRoundedRectangle(
-                topLeadingRadius: Self.cardRadius,
-                bottomLeadingRadius: Self.cardRadius,
-                bottomTrailingRadius: 0,
-                topTrailingRadius: 0
-            )
-            .fill(accentColor)
-            .frame(width: 5)
+            HStack(spacing: 0) {
+                UnevenRoundedRectangle(
+                    topLeadingRadius: Self.cardRadius,
+                    bottomLeadingRadius: Self.cardRadius,
+                    bottomTrailingRadius: 0,
+                    topTrailingRadius: 0
+                )
+                .fill(accentColor)
+                .frame(width: 5)
 
-            VStack(alignment: .leading, spacing: 4) {
-                if fields.contains(.title) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "moon.zzz.fill")
-                            .font(.system(size: 9))
-                            .foregroundColor(theme.secondaryText)
+                VStack(alignment: .leading, spacing: 4) {
+                    if fields.contains(.title) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "moon.zzz.fill")
+                                .font(.system(size: 9))
+                                .foregroundColor(theme.secondaryText)
 
-                        Text(tab.displayTitle)
-                            .font(.system(size: 12, weight: .regular))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .foregroundColor(theme.secondaryText)
+                            Text(tab.displayTitle)
+                                .font(.system(size: 12, weight: .regular))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .foregroundColor(theme.secondaryText)
 
-                        Spacer(minLength: 4)
+                            Spacer(minLength: 4)
 
-                        if tab.paneCount > 1 {
-                            PaneCountBadge(count: tab.paneCount, color: theme.secondaryText)
-                        }
-
-                        if isHovering {
-                            Button(action: onDiscard) {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 9, weight: .semibold))
-                                    .foregroundColor(theme.secondaryText)
+                            if tab.paneCount > 1 {
+                                PaneCountBadge(count: tab.paneCount, color: theme.secondaryText)
                             }
-                            .buttonStyle(.plain)
-                            .help("Discard sleeping tab")
+                        }
+                    }
+
+                    if fields.contains(.directory), let dir = tab.directoryName {
+                        HStack(spacing: 4) {
+                            Image(systemName: "folder")
+                                .font(.system(size: 9))
+                                .foregroundColor(theme.secondaryText)
+                            Text(dir)
+                                .font(.system(size: 10))
+                                .foregroundColor(theme.secondaryText)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    if fields.contains(.gitBranch), let branch = tab.gitBranch {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.triangle.branch")
+                                .font(.system(size: 9))
+                                .foregroundColor(theme.secondaryText)
+                            Text(branch)
+                                .font(.system(size: 10))
+                                .foregroundColor(theme.secondaryText)
+                                .lineLimit(1)
                         }
                     }
                 }
-
-                if fields.contains(.directory), let dir = tab.directoryName {
-                    HStack(spacing: 4) {
-                        Image(systemName: "folder")
-                            .font(.system(size: 9))
-                            .foregroundColor(theme.secondaryText)
-                        Text(dir)
-                            .font(.system(size: 10))
-                            .foregroundColor(theme.secondaryText)
-                            .lineLimit(1)
-                    }
-                }
-
-                if fields.contains(.gitBranch), let branch = tab.gitBranch {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.system(size: 9))
-                            .foregroundColor(theme.secondaryText)
-                        Text(branch)
-                            .font(.system(size: 10))
-                            .foregroundColor(theme.secondaryText)
-                            .lineLimit(1)
-                    }
-                }
+                .padding(.vertical, 7)
+                .padding(.leading, 8)
+                .padding(.trailing, 4)
             }
-            .padding(.vertical, 7)
-            .padding(.leading, 8)
-            .padding(.trailing, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                onWake()
+            }
+
+            Button(action: onDiscard) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(isHoveringDiscard ? theme.foreground : theme.secondaryText)
+                    .frame(width: 22, height: 22)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5)
+                            .fill(isHoveringDiscard ? theme.secondaryText.opacity(0.22) : Color.clear)
+                    )
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .opacity(isHovering || isHoveringDiscard ? 0.9 : 0.45)
+            .padding(.trailing, 6)
+            .onHover { isHoveringDiscard = $0 }
+            .help("Discard sleeping tab")
         }
-        .opacity(isHovering ? 0.92 : 0.72)
+        .opacity(isHovering ? 0.95 : 0.75)
         .clipShape(RoundedRectangle(cornerRadius: Self.cardRadius))
         .background(
             RoundedRectangle(cornerRadius: Self.cardRadius)

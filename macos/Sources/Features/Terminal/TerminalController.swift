@@ -810,6 +810,10 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     func closeForHibernation() {
         guard let window = window else { return }
         cancelPendingInitialPresentation()
+        for surface in surfaceTree {
+            TabMetadataStore.shared.removeAll(for: surface.id)
+            NotificationStore.shared.clearAll(tabId: surface.id)
+        }
         focusedSurface = nil
         window.undoManager?.removeAllActions(withTarget: self)
         // Clearing surfaceTree drops all SurfaceViews/PTYs immediately and
@@ -1387,9 +1391,14 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     override func windowWillClose(_ notification: Notification) {
         super.windowWillClose(notification)
         cancelPendingInitialPresentation()
+        for surface in surfaceTree {
+            TabMetadataStore.shared.removeAll(for: surface.id)
+            NotificationStore.shared.clearAll(tabId: surface.id)
+        }
         sidebarTabManager?.invalidate()
         sidebarTabManager = nil
         sidebarHostingView = nil
+        gitPanelModel?.invalidate()
         gitPanelModel = nil
         self.relabelTabs()
 
@@ -1428,6 +1437,14 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         self.relabelTabs()
         self.fixTabBar()
         self.syncSidebarWidth()
+        self.gitPanelModel?.isActive = true
+    }
+
+    override func windowDidResignKey(_ notification: Notification) {
+        super.windowDidResignKey(notification)
+        if let window, window !== (window.tabGroup?.selectedWindow ?? window) {
+            self.gitPanelModel?.isActive = false
+        }
     }
 
     private func syncSidebarWidth() {
