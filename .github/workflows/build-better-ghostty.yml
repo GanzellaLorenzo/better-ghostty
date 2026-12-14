@@ -1,0 +1,97 @@
+name: Build Better Ghostty (macOS)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+concurrency:
+  group: build-better-ghostty-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-macos:
+    runs-on: macos-26
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          ls -d /Applications/Xcode*.app
+          BEST_XCODE=$(ls -d /Applications/Xcode*.app | grep -vi beta | sort -V | tail -n 1 || true)
+          if [ -z "$BEST_XCODE" ]; then
+            BEST_XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          fi
+          echo "Selecting: $BEST_XCODE"
+          sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
+          xcodebuild -version
+
+      - name: Cache GhosttyKit and resources
+        id: cache-ghosttykit
+        uses: actions/cache@v4
+        with:
+          path: |
+            macos/GhosttyKit.xcframework
+            zig-out/share
+          key: ghosttykit-arm64-v1-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**', 'include/**', 'po/**') }}
+
+      - name: Setup Zig
+        if: steps.cache-ghosttykit.outputs.cache-hit != 'true'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+
+      - name: Ensure Metal Toolchain
+        if: steps.cache-ghosttykit.outputs.cache-hit != 'true'
+        run: |
+          xcrun --find metal || xcodebuild -downloadComponent MetalToolchain
+
+      - name: Install gettext
+        if: steps.cache-ghosttykit.outputs.cache-hit != 'true'
+        run: |
+          brew install gettext
+          echo "$(brew --prefix gettext)/bin" >> "$GITHUB_PATH"
+
+      - name: Build GhosttyKit and resources
+        if: steps.cache-ghosttykit.outputs.cache-hit != 'true'
+        run: |
+          zig build -Doptimize=ReleaseFast -Demit-macos-app=false -Dxcframework-target=native
+
+      - name: Build Ghostty.app (ReleaseLocal)
+        run: |
+          cd macos
+          xcodebuild \
+            -project Ghostty.xcodeproj \
+            -scheme Ghostty \
+            -configuration ReleaseLocal \
+            -arch arm64 \
+            SYMROOT="$PWD/build" \
+            CODE_SIGN_IDENTITY="-" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Run Swift unit tests
+        run: |
+          cd macos
+          xcodebuild \
+            -project Ghostty.xcodeproj \
+            -scheme Ghostty \
+            -skip-testing:GhosttyUITests \
+            -arch arm64 \
+            CODE_SIGN_IDENTITY="-" \
+            DEVELOPMENT_TEAM="" \
+            test
+
+      - name: Package BetterGhostty-macos-arm64.zip
+        run: |
+          cd macos/build/ReleaseLocal
+          ditto -c -k --sequesterRsrc --keepParent Ghostty.app "$GITHUB_WORKSPACE/BetterGhostty-macos-arm64.zip"
+          ls -lh "$GITHUB_WORKSPACE/BetterGhostty-macos-arm64.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BetterGhostty-macos-arm64
+          path: BetterGhostty-macos-arm64.zip
+          retention-days: 14
