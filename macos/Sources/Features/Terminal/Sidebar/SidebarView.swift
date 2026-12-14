@@ -289,6 +289,20 @@ struct SidebarView: View {
 
                 Spacer(minLength: 4)
 
+                if liveTabs.count >= 2 {
+                    Button {
+                        tabManager.openGroupAsGrid(group)
+                    } label: {
+                        Image(systemName: "rectangle.split.2x2")
+                            .font(.system(size: 10))
+                            .foregroundColor(theme.secondaryText)
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open group in split grid")
+                }
+
                 if !liveTabs.isEmpty && tabManager.tabs.count > 1 {
                     Button {
                         tabManager.hibernateGroup(group)
@@ -341,6 +355,11 @@ struct SidebarView: View {
                 }
 
                 Divider()
+
+                Button("Open Group as Split Grid") {
+                    tabManager.openGroupAsGrid(group)
+                }
+                .disabled(liveTabs.count < 2)
 
                 Button("Hibernate Group Tabs") {
                     tabManager.hibernateGroup(group)
@@ -474,6 +493,18 @@ struct SidebarView: View {
                 tabManager.moveTabToNewWindow(tab)
             }
             .disabled(tabManager.tabs.count <= 1)
+
+            if !tab.isSelected {
+                Button("Split with Current Tab") {
+                    tabManager.mergeTabWithCurrent(tab)
+                }
+            }
+
+            if tab.paneCount > 1 {
+                Button("Unmerge Splits to Tabs") {
+                    tabManager.unmergeSplitsToTabs(for: tab)
+                }
+            }
 
             let windowTargets = tabManager.otherWindowTargets(for: tab)
             if !windowTargets.isEmpty {
@@ -655,22 +686,39 @@ struct SidebarView: View {
                         dragState?.detached = detached
                         if detached { dragState?.targetSlot = drag.sourceIndex }
                     }
-                    if !detached { SidebarDragGhost.shared.hide() }
+                    if !detached {
+                        SidebarDragGhost.shared.hide()
+                        SidebarSplitDropOverlay.shared.hide()
+                    }
                 }
 
                 if detached {
                     let mouse = NSEvent.mouseLocation
-                    let target = tabManager.dropTargetWindow(for: tab, at: mouse)
-                    dragState?.dropTarget = target
-                    let hint: String
-                    if let target {
-                        hint = "Move to \"\(target.title)\""
-                    } else if tabManager.tabs.count <= 1 {
-                        hint = "Already its own window"
+                    let splitTarget = tabManager.splitDropTarget(for: tab, at: mouse)
+                    dragState?.splitDropTarget = splitTarget
+
+                    if let splitTarget {
+                        dragState?.dropTarget = nil
+                        SidebarSplitDropOverlay.shared.show(rectInScreen: splitTarget.highlightRectInScreen)
+                        SidebarDragGhost.shared.show(
+                            title: tab.displayTitle,
+                            hint: "Split \(splitTarget.zone.rawValue)",
+                            at: mouse
+                        )
                     } else {
-                        hint = "Open in new window"
+                        SidebarSplitDropOverlay.shared.hide()
+                        let target = tabManager.dropTargetWindow(for: tab, at: mouse)
+                        dragState?.dropTarget = target
+                        let hint: String
+                        if let target {
+                            hint = "Move to \"\(target.title)\""
+                        } else if tabManager.tabs.count <= 1 {
+                            hint = "Already its own window"
+                        } else {
+                            hint = "Open in new window"
+                        }
+                        SidebarDragGhost.shared.show(title: tab.displayTitle, hint: hint, at: mouse)
                     }
-                    SidebarDragGhost.shared.show(title: tab.displayTitle, hint: hint, at: mouse)
                 } else {
                     let slot = targetSlot(for: drag)
                     if slot != drag.targetSlot {
@@ -697,10 +745,14 @@ struct SidebarView: View {
     /// or, failing that, pop the tab out into a new window there.
     private func dropOutsideSidebar(_ tab: SidebarTabManager.TabItem) {
         SidebarDragGhost.shared.hide()
+        SidebarSplitDropOverlay.shared.hide()
+        let splitTarget = dragState?.splitDropTarget
         let target = dragState?.dropTarget
         dragState = nil
         let mouse = NSEvent.mouseLocation
-        if let target {
+        if let splitTarget {
+            tabManager.dropTabIntoSplit(tab, target: splitTarget)
+        } else if let target {
             tabManager.moveTab(tab, to: target)
         } else {
             tabManager.moveTabToNewWindow(tab, at: mouse)
@@ -786,6 +838,8 @@ private struct TabDragState {
     var detached = false
     /// The other window under the cursor while detached, if any.
     var dropTarget: SidebarTabManager.WindowTarget?
+    /// The terminal split pane drop zone under the cursor while detached, if any.
+    var splitDropTarget: SidebarTabManager.SplitDropTarget?
     /// The position the dragged card would land at right now (0-based
     /// index in the final order).
     var targetSlot: Int

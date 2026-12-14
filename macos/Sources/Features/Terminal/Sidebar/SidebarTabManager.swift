@@ -525,6 +525,247 @@ class SidebarTabManager: ObservableObject {
 
     // MARK: - Moving Between Windows
 
+    struct SplitDropTarget {
+        let hostWindow: NSWindow
+        let destinationSurface: Ghostty.SurfaceView
+        let zone: TerminalSplitDropZone
+        let highlightRectInScreen: NSRect
+    }
+
+    /// Finds a visible terminal pane under `screenPoint` (excluding `tab`'s own window)
+    /// and computes the half-pane highlight rect for drag-to-split.
+    func splitDropTarget(for tab: TabItem, at screenPoint: NSPoint) -> SplitDropTarget? {
+        guard let sourceWindow = tab.window else { return nil }
+
+        for w in NSApp.orderedWindows {
+            guard let destWindow = w as? TerminalWindow,
+                  destWindow.isVisible,
+                  destWindow.frame.contains(screenPoint) else {
+                continue
+            }
+            guard destWindow !== sourceWindow,
+                  let destController = destWindow.windowController as? TerminalController else {
+                return nil
+            }
+
+            for surface in destController.surfaceTree {
+                guard surface.window === destWindow else { continue }
+                let rectInWindow = surface.convert(surface.bounds, to: nil)
+                let rectInScreen = destWindow.convertToScreen(rectInWindow)
+                guard rectInScreen.contains(screenPoint),
+                      rectInScreen.width > 16,
+                      rectInScreen.height > 16 else {
+                    continue
+                }
+
+                // TerminalSplitDropZone uses top-down coordinates; AppKit screen coords are bottom-up.
+                let localPoint = CGPoint(
+                    x: screenPoint.x - rectInScreen.minX,
+                    y: rectInScreen.maxY - screenPoint.y
+                )
+                let zone = TerminalSplitDropZone.calculate(at: localPoint, in: rectInScreen.size)
+                let highlightRect: NSRect
+                switch zone {
+                case .left:
+                    highlightRect = NSRect(
+                        x: rectInScreen.minX,
+                        y: rectInScreen.minY,
+                        width: rectInScreen.width / 2,
+                        height: rectInScreen.height
+                    )
+                case .right:
+                    highlightRect = NSRect(
+                        x: rectInScreen.minX + rectInScreen.width / 2,
+                        y: rectInScreen.minY,
+                        width: rectInScreen.width / 2,
+                        height: rectInScreen.height
+                    )
+                case .top:
+                    highlightRect = NSRect(
+                        x: rectInScreen.minX,
+                        y: rectInScreen.minY + rectInScreen.height / 2,
+                        width: rectInScreen.width,
+                        height: rectInScreen.height / 2
+                    )
+                case .bottom:
+                    highlightRect = NSRect(
+                        x: rectInScreen.minX,
+                        y: rectInScreen.minY,
+                        width: rectInScreen.width,
+                        height: rectInScreen.height / 2
+                    )
+                }
+
+                return SplitDropTarget(
+                    hostWindow: destWindow,
+                    destinationSurface: surface,
+                    zone: zone,
+                    highlightRectInScreen: highlightRect
+                )
+            }
+            return nil
+        }
+        return nil
+    }
+
+    /// Moves a sidebar tab's live surface tree into a split pane of `target.hostWindow`
+    /// without killing any running shell or AI agent process.
+    func dropTabIntoSplit(_ tab: TabItem, target: SplitDropTarget) {
+        guard let sourceWindow = tab.window,
+              sourceWindow !== target.hostWindow,
+              let sourceController = sourceWindow.windowController as? TerminalController,
+              let destController = target.hostWindow.windowController as? TerminalController,
+              let destNode = destController.surfaceTree.root?.node(view: target.destinationSurface) else {
+            return
+        }
+
+        let detachedTree = sourceController.detachSurfaceTreeForTransfer()
+        guard let sourceRoot = detachedTree.root else { return }
+
+        let combinedNode: SplitTree<Ghostty.SurfaceView>.Node
+        switch target.zone {
+        case .left:
+            combinedNode = .split(.init(
+                direction: .horizontal,
+                ratio: 0.5,
+                left: sourceRoot,
+                right: .leaf(view: target.destinationSurface)
+            ))
+        case .right:
+            combinedNode = .split(.init(
+                direction: .horizontal,
+                ratio: 0.5,
+                left: .leaf(view: target.destinationSurface),
+                right: sourceRoot
+            ))
+        case .top:
+            combinedNode = .split(.init(
+                direction: .vertical,
+                ratio: 0.5,
+                left: sourceRoot,
+                right: .leaf(view: target.destinationSurface)
+            ))
+        case .bottom:
+            combinedNode = .split(.init(
+                direction: .vertical,
+                ratio: 0.5,
+                left: .leaf(view: target.destinationSurface),
+                right: sourceRoot
+            ))
+        }
+
+        guard let newTree = try? destController.surfaceTree.replacing(node: destNode, with: combinedNode) else {
+            return
+        }
+
+        let focusTarget = detachedTree.first ?? target.destinationSurface
+        destController.surfaceTree = newTree
+        destController.focusedSurface = focusTarget
+        target.hostWindow.makeKeyAndOrderFront(nil)
+        DispatchQueue.main.async {
+            Ghostty.moveFocus(to: focusTarget, from: nil)
+        }
+        refresh()
+    }
+
+    func mergeTabWithCurrent(_ tab: TabItem, zone: TerminalSplitDropZone = .right) {
+        guard let currentWindow = window?.tabGroup?.selectedWindow ?? window,
+              currentWindow !== tab.window,
+              let destController = currentWindow.windowController as? TerminalController,
+              let destSurface = destController.focusedSurface ?? destController.surfaceTree.first else {
+            return
+        }
+        let dummyTarget = SplitDropTarget(
+            hostWindow: currentWindow,
+            destinationSurface: destSurface,
+            zone: zone,
+            highlightRectInScreen: .zero
+        )
+        dropTabIntoSplit(tab, target: dummyTarget)
+    }
+
+    func openGroupAsGrid(_ group: TabGroupStore.TabGroup) {
+        let groupTabs = tabs.filter { $0.groupId == group.id }
+        guard groupTabs.count >= 2 else { return }
+
+        let hostTab = groupTabs.first(where: { $0.isSelected }) ?? groupTabs[0]
+        guard let hostWindow = hostTab.window,
+              let hostController = hostWindow.windowController as? TerminalController else {
+            return
+        }
+
+        var allSurfaces: [Ghostty.SurfaceView] = []
+        for tab in groupTabs {
+            guard let w = tab.window,
+                  let controller = w.windowController as? TerminalController else {
+                continue
+            }
+            if w === hostWindow {
+                allSurfaces.append(contentsOf: controller.surfaceTree)
+            } else {
+                let detached = controller.detachSurfaceTreeForTransfer()
+                allSurfaces.append(contentsOf: detached)
+            }
+        }
+
+        guard allSurfaces.count >= 2 else { return }
+        let gridTree = SplitGridBuilder.build(from: allSurfaces)
+        let focusTarget = allSurfaces[0]
+        hostController.surfaceTree = gridTree
+        hostController.focusedSurface = focusTarget
+        hostWindow.makeKeyAndOrderFront(nil)
+        DispatchQueue.main.async {
+            Ghostty.moveFocus(to: focusTarget, from: nil)
+        }
+        refresh()
+    }
+
+    func unmergeSplitsToTabs(for tab: TabItem) {
+        guard let sourceWindow = tab.window,
+              let controller = sourceWindow.windowController as? TerminalController,
+              controller.surfaceTree.isSplit,
+              let appDelegate = NSApplication.shared.delegate as? AppDelegate else {
+            return
+        }
+
+        let allSurfaces = Array(controller.surfaceTree)
+        guard allSurfaces.count > 1 else { return }
+
+        let firstSurface = allSurfaces[0]
+        controller.surfaceTree = SplitTree(view: firstSurface)
+        controller.focusedSurface = firstSurface
+
+        let groupFrame = sourceWindow.frame
+        let sourceColor = (sourceWindow as? TerminalWindow)?.tabColor ?? .none
+        var anchor: NSWindow = sourceWindow
+
+        for surface in allSurfaces.dropFirst() {
+            let newController = TerminalController(appDelegate.ghostty, withSurfaceTree: SplitTree(view: surface))
+            newController.isBackgroundOpaque = controller.isBackgroundOpaque
+            guard let newWindow = newController.window else { continue }
+            if let terminalWindow = newWindow as? TerminalWindow {
+                terminalWindow.tabColor = sourceColor
+            }
+            if let gid = tab.groupId {
+                TabGroupStore.shared.assign(windowID: ObjectIdentifier(newWindow), to: gid)
+            }
+            if let currentGroup = newWindow.tabGroup, currentGroup !== sourceWindow.tabGroup {
+                currentGroup.removeWindow(newWindow)
+            }
+            newWindow.setFrame(groupFrame, display: false)
+            anchor.addTabbedWindowSafely(newWindow, ordered: .above)
+            newWindow.setFrame(groupFrame, display: false)
+            newController.showWindow(nil)
+            anchor = newWindow
+        }
+
+        sourceWindow.makeKeyAndOrderFront(nil)
+        DispatchQueue.main.async {
+            Ghostty.moveFocus(to: firstSurface, from: nil)
+        }
+        refresh()
+    }
+
     /// A tab group (top-level window) that a tab can be moved into.
     struct WindowTarget: Identifiable {
         let id: ObjectIdentifier

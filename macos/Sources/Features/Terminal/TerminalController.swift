@@ -821,6 +821,17 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         surfaceTree = .init()
     }
 
+    /// Detaches and returns all live surfaces from this tab without closing
+    /// their PTYs, then closes this empty tab window without registering undo.
+    func detachSurfaceTreeForTransfer() -> SplitTree<Ghostty.SurfaceView> {
+        let detached = surfaceTree
+        cancelPendingInitialPresentation()
+        focusedSurface = nil
+        window?.undoManager?.removeAllActions(withTarget: self)
+        surfaceTree = .init()
+        return detached
+    }
+
     /// Honor window-close-tab-focus before this tab's window closes. By
     /// default AppKit selects the right neighbor when the selected tab
     /// closes; `left` selects the left neighbor instead. Only reroutes
