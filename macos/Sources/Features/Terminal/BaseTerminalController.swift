@@ -291,9 +291,13 @@ class BaseTerminalController: NSWindowController,
         // We can only create new splits for surfaces in our tree.
         guard surfaceTree.root?.node(view: oldView) != nil else { return nil }
 
-        // Create a new surface view
+        // Create a new surface view with IPC & session detection environment variables
         guard let ghostty_app = ghostty.app else { return nil }
-        let newView = Ghostty.SurfaceView(ghostty_app, baseConfig: config)
+        let splitUUID = UUID()
+        var splitConfig = config ?? Ghostty.SurfaceConfiguration()
+        splitConfig.environmentVariables["GHOSTTY_SOCKET"] = "/tmp/ghostty-\(getuid()).sock"
+        splitConfig.environmentVariables["GHOSTTY_TAB_ID"] = splitUUID.uuidString
+        let newView = Ghostty.SurfaceView(ghostty_app, baseConfig: splitConfig, uuid: splitUUID)
 
         // Do the split
         let newTree: SplitTree<Ghostty.SurfaceView>

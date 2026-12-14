@@ -1908,12 +1908,20 @@ extension Ghostty {
 
             let container = try decoder.container(keyedBy: CodingKeys.self)
             let uuid = UUID(uuidString: try container.decode(String.self, forKey: .uuid))
+            let resolvedUUID = uuid ?? UUID()
             var config = Ghostty.SurfaceConfiguration()
             config.workingDirectory = try container.decode(String?.self, forKey: .pwd)
+            config.environmentVariables["GHOSTTY_SOCKET"] = "/tmp/ghostty-\(getuid()).sock"
+            config.environmentVariables["GHOSTTY_TAB_ID"] = resolvedUUID.uuidString
+            if let resumeCommands = decoder.userInfo[TabHibernationStore.resumeCommandsUserInfoKey] as? [UUID: String],
+               let resumeCommand = resumeCommands[resolvedUUID],
+               !Ghostty.Shell.containsControlCharacters(resumeCommand) {
+                config.initialInput = "\(resumeCommand)\n"
+            }
             let savedTitle = try container.decodeIfPresent(String.self, forKey: .title)
             let isUserSetTitle = try container.decodeIfPresent(Bool.self, forKey: .isUserSetTitle) ?? false
 
-            self.init(app, baseConfig: config, uuid: uuid)
+            self.init(app, baseConfig: config, uuid: resolvedUUID)
 
             // Restore the saved title after initialization
             if let title = savedTitle {

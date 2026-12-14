@@ -228,14 +228,15 @@ class SidebarTabManager: ObservableObject {
             tabWindows = [window]
         }
 
-        let liveWindowIDs = Set(tabWindows.map(ObjectIdentifier.init))
-        attentionWindows.formIntersection(liveWindowIDs)
-
         let selectedWindow = window.tabGroup?.selectedWindow ?? window
         let metadataStore = TabMetadataStore.shared
         let hibernationStore = TabHibernationStore.shared
 
-        let newTabs = tabWindows.map { w -> TabItem in
+        let liveWindows = tabWindows.filter { !hibernationStore.isHibernating(ObjectIdentifier($0)) }
+        let liveWindowIDs = Set(liveWindows.map(ObjectIdentifier.init))
+        attentionWindows.formIntersection(liveWindowIDs)
+
+        let newTabs = liveWindows.map { w -> TabItem in
             let controller = w.windowController as? BaseTerminalController
             let surface = controller?.focusedSurface
             let wid = ObjectIdentifier(w)

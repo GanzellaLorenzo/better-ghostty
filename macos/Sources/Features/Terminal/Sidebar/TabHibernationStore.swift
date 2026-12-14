@@ -8,6 +8,7 @@ import Combine
 final class TabHibernationStore: ObservableObject {
     static let shared = TabHibernationStore()
     static let autoHibernateMinutesKey = "BetterGhosttyAutoHibernateMinutes"
+    static let resumeCommandsUserInfoKey = CodingUserInfoKey(rawValue: "betterGhostty.resumeCommands")!
 
     struct HibernatedTab: Identifiable, Equatable {
         let id: UUID
@@ -21,6 +22,41 @@ final class TabHibernationStore: ObservableObject {
         let splitTreeData: Data
         let originalIndex: Int
         let hibernatedAt: Date
+        let resumeCommands: [UUID: String]
+        let resumeSummary: String?
+        var groupId: UUID?
+
+        init(
+            id: UUID,
+            title: String,
+            titleOverride: String?,
+            pwd: String?,
+            gitBranch: String?,
+            tabColor: TerminalTabColor,
+            paneCount: Int,
+            focusedSurfaceId: UUID?,
+            splitTreeData: Data,
+            originalIndex: Int,
+            hibernatedAt: Date,
+            resumeCommands: [UUID: String] = [:],
+            resumeSummary: String? = nil,
+            groupId: UUID? = nil
+        ) {
+            self.id = id
+            self.title = title
+            self.titleOverride = titleOverride
+            self.pwd = pwd
+            self.gitBranch = gitBranch
+            self.tabColor = tabColor
+            self.paneCount = paneCount
+            self.focusedSurfaceId = focusedSurfaceId
+            self.splitTreeData = splitTreeData
+            self.originalIndex = originalIndex
+            self.hibernatedAt = hibernatedAt
+            self.resumeCommands = resumeCommands
+            self.resumeSummary = resumeSummary
+            self.groupId = groupId
+        }
 
         /// The last path component of the pwd, for compact display.
         var directoryName: String? {
@@ -57,6 +93,7 @@ final class TabHibernationStore: ObservableObject {
 
     private var buckets: [ObjectIdentifier: GroupBucket] = [:]
     private var pinnedWindowIDs: Set<ObjectIdentifier> = []
+    private var hibernatingWindowIDs: Set<ObjectIdentifier> = []
     private var lastActiveAt: [ObjectIdentifier: Date] = [:]
 
     @Published private(set) var version: UInt64 = 0
@@ -207,7 +244,12 @@ final class TabHibernationStore: ObservableObject {
 
     func clearWindowState(_ windowID: ObjectIdentifier) {
         pinnedWindowIDs.remove(windowID)
+        hibernatingWindowIDs.remove(windowID)
         lastActiveAt.removeValue(forKey: windowID)
+    }
+
+    func isHibernating(_ windowID: ObjectIdentifier) -> Bool {
+        hibernatingWindowIDs.contains(windowID)
     }
 
     var autoHibernateMinutes: Int {
@@ -258,7 +300,7 @@ final class TabHibernationStore: ObservableObject {
         }
 
         for tabGroup in groupsByID.values {
-            let windows = tabGroup.windows
+            let windows = tabGroup.windows.filter { !isHibernating(ObjectIdentifier($0)) }
             guard windows.count > 1 else { continue }
 
             let selected = tabGroup.selectedWindow
@@ -294,18 +336,45 @@ final class TabHibernationStore: ObservableObject {
 
     @discardableResult
     static func hibernateWindow(_ targetWindow: NSWindow) -> Bool {
-        guard let controller = targetWindow.windowController as? TerminalController,
-              let tabGroup = targetWindow.tabGroup,
-              tabGroup.windows.count > 1 else {
+        let wid = ObjectIdentifier(targetWindow)
+        guard !shared.isHibernating(wid),
+              let controller = targetWindow.windowController as? TerminalController,
+              let tabGroup = targetWindow.tabGroup else {
             return false
         }
 
-        let windows = tabGroup.windows
-        let originalIndex = windows.firstIndex(of: targetWindow) ?? 0
+        let liveWindows = tabGroup.windows.filter { !shared.isHibernating(ObjectIdentifier($0)) }
+        guard liveWindows.count > 1,
+              let originalIndex = liveWindows.firstIndex(of: targetWindow) else {
+            return false
+        }
 
         if tabGroup.selectedWindow === targetWindow {
-            let neighbor = originalIndex > 0 ? windows[originalIndex - 1] : windows[originalIndex + 1]
+            let neighbor = originalIndex > 0 ? liveWindows[originalIndex - 1] : liveWindows[originalIndex + 1]
             neighbor.makeKeyAndOrderFront(nil)
+        }
+
+        var resumeCommands: [UUID: String] = [:]
+        var sessionLabels: [String] = []
+        var pidsToExit: [pid_t] = []
+
+        for surface in controller.surfaceTree {
+            if let detected = TabSessionDetector.detectSession(for: surface) {
+                resumeCommands[surface.id] = detected.resumeCommand
+                sessionLabels.append(detected.label)
+                if let pid = detected.pid, pid > 0 {
+                    pidsToExit.append(pid)
+                }
+            }
+        }
+
+        let resumeSummary: String?
+        if sessionLabels.count == 1 {
+            resumeSummary = sessionLabels[0]
+        } else if sessionLabels.count > 1 {
+            resumeSummary = "\(sessionLabels.count) sessions"
+        } else {
+            resumeSummary = nil
         }
 
         let splitTreeData = (try? JSONEncoder().encode(controller.surfaceTree)) ?? Data()
@@ -322,12 +391,40 @@ final class TabHibernationStore: ObservableObject {
             focusedSurfaceId: controller.focusedSurface?.id,
             splitTreeData: splitTreeData,
             originalIndex: originalIndex,
-            hibernatedAt: Date()
+            hibernatedAt: Date(),
+            resumeCommands: resumeCommands,
+            resumeSummary: resumeSummary
         )
 
         shared.add(hibernated, to: tabGroup, fallbackWindow: targetWindow)
-        shared.clearWindowState(ObjectIdentifier(targetWindow))
-        controller.closeForHibernation()
+
+        if pidsToExit.isEmpty {
+            shared.clearWindowState(wid)
+            controller.closeForHibernation()
+            return true
+        }
+
+        // Graceful shutdown: send SIGTERM so CLI tools (e.g. Claude Code SessionEnd hooks)
+        // finish cleanly before the PTY is torn down, while already showing the tab as
+        // sleeping in the sidebar.
+        shared.hibernatingWindowIDs.insert(wid)
+        shared.version &+= 1
+        for pid in pidsToExit {
+            kill(pid, SIGTERM)
+        }
+
+        Task { @MainActor [weak controller, weak targetWindow] in
+            for _ in 0..<35 {
+                let allExited = pidsToExit.allSatisfy { kill($0, 0) != 0 }
+                if allExited { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            shared.clearWindowState(wid)
+            if let controller, targetWindow != nil {
+                controller.closeForHibernation()
+            }
+            shared.version &+= 1
+        }
         return true
     }
 
@@ -339,14 +436,23 @@ final class TabHibernationStore: ObservableObject {
         }
 
         let tree: SplitTree<Ghostty.SurfaceView>
+        let decoder = JSONDecoder()
+        decoder.userInfo[resumeCommandsUserInfoKey] = hibernated.resumeCommands
         if !hibernated.splitTreeData.isEmpty,
-           let decoded = try? JSONDecoder().decode(SplitTree<Ghostty.SurfaceView>.self, from: hibernated.splitTreeData),
+           let decoded = try? decoder.decode(SplitTree<Ghostty.SurfaceView>.self, from: hibernated.splitTreeData),
            !decoded.isEmpty {
             tree = decoded
         } else {
+            let fallbackUUID = UUID()
             var config = Ghostty.SurfaceConfiguration()
             config.workingDirectory = hibernated.pwd
-            tree = SplitTree(view: Ghostty.SurfaceView(ghosttyApp, baseConfig: config))
+            config.environmentVariables["GHOSTTY_SOCKET"] = "/tmp/ghostty-\(getuid()).sock"
+            config.environmentVariables["GHOSTTY_TAB_ID"] = fallbackUUID.uuidString
+            if let cmd = hibernated.resumeCommands.values.first,
+               !Ghostty.Shell.containsControlCharacters(cmd) {
+                config.initialInput = "\(cmd)\n"
+            }
+            tree = SplitTree(view: Ghostty.SurfaceView(ghosttyApp, baseConfig: config, uuid: fallbackUUID))
         }
 
         let controller = TerminalController(appDelegate.ghostty, withSurfaceTree: tree)

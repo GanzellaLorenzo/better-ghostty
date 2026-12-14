@@ -895,6 +895,18 @@ private struct SidebarHibernatedCard: View {
                                 .lineLimit(1)
                         }
                     }
+
+                    if let resumeSummary = tab.resumeSummary {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.clockwise.circle.fill")
+                                .font(.system(size: 9))
+                                .foregroundColor(theme.attentionColor)
+                            Text(resumeSummary)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(theme.foreground.opacity(0.8))
+                                .lineLimit(1)
+                        }
+                    }
                 }
                 .padding(.vertical, 7)
                 .padding(.leading, 8)
