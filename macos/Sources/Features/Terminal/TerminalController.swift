@@ -804,6 +804,18 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         window.close()
     }
 
+    /// Closes this tab immediately for hibernation without registering undo state
+    /// and eagerly releases all surfaces/PTYs so CPU and memory drop to zero.
+    func closeForHibernation() {
+        guard let window = window else { return }
+        cancelPendingInitialPresentation()
+        focusedSurface = nil
+        window.undoManager?.removeAllActions(withTarget: self)
+        // Clearing surfaceTree drops all SurfaceViews/PTYs immediately and
+        // triggers window.close() via surfaceTreeDidChange(from:to:).
+        surfaceTree = .init()
+    }
+
     private func closeOtherTabsImmediately() {
         guard let window = window else { return }
         guard let tabGroup = window.tabGroup else { return }
@@ -1345,6 +1357,10 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     override func windowWillClose(_ notification: Notification) {
         super.windowWillClose(notification)
         cancelPendingInitialPresentation()
+        sidebarTabManager?.invalidate()
+        sidebarTabManager = nil
+        sidebarHostingView = nil
+        gitPanelModel = nil
         self.relabelTabs()
 
         // If we remove a window, we reset the cascade point to the key window so that

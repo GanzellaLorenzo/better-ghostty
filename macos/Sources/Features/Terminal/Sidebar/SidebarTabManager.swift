@@ -14,7 +14,9 @@ class SidebarTabManager: ObservableObject {
         let isSelected: Bool
         let needsAttention: Bool
         let tabColor: TerminalTabColor
-        let window: NSWindow
+        let paneCount: Int
+        let isPinned: Bool
+        weak var window: NSWindow?
 
         /// The last path component of the pwd, for compact display.
         var directoryName: String? {
@@ -34,10 +36,13 @@ class SidebarTabManager: ObservableObject {
                 && lhs.statusEntries == rhs.statusEntries
                 && lhs.needsAttention == rhs.needsAttention
                 && lhs.tabColor == rhs.tabColor
+                && lhs.paneCount == rhs.paneCount
+                && lhs.isPinned == rhs.isPinned
         }
     }
 
     @Published var tabs: [TabItem] = []
+    @Published var hibernatedTabs: [TabHibernationStore.HibernatedTab] = []
 
     /// True between a drop and the deferred window reorder; `refresh()`
     /// skips while set so the still-old window order can't snap the list
@@ -53,6 +58,7 @@ class SidebarTabManager: ObservableObject {
 
     private weak var window: NSWindow?
     private var observers: [NSObjectProtocol] = []
+    private var cancellables: Set<AnyCancellable> = []
     private var timer: Timer?
 
     init(window: NSWindow, bellTriggersAttention: Bool = true) {
@@ -65,6 +71,17 @@ class SidebarTabManager: ObservableObject {
     deinit {
         timer?.invalidate()
         observers.forEach { NotificationCenter.default.removeObserver($0) }
+        cancellables.removeAll()
+    }
+
+    func invalidate() {
+        timer?.invalidate()
+        timer = nil
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        observers.removeAll()
+        cancellables.removeAll()
+        tabs = []
+        hibernatedTabs = []
     }
 
     private func setupObservers() {
@@ -130,9 +147,21 @@ class SidebarTabManager: ObservableObject {
         }
         observers.append(ipcNotifObserver)
 
-        // Poll periodically for tab group changes, title changes, pwd changes, metadata changes.
+        // Hibernation store updates (sleep/wake/pin/discard)
+        TabHibernationStore.shared.$version
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.refresh()
+            }
+            .store(in: &cancellables)
+
+        // Poll periodically only when this tab's window is the active/selected one
+        // in its tab group, avoiding background CPU/disk polling across hidden tabs.
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            self?.refresh()
+            guard let self,
+                  let window = self.window,
+                  window === (window.tabGroup?.selectedWindow ?? window) else { return }
+            self.refresh()
         }
     }
 
@@ -154,7 +183,7 @@ class SidebarTabManager: ObservableObject {
 
     /// Read the git branch from .git/HEAD in the given directory.
     /// Walks up to find the repo root (supports subdirectories).
-    private func gitBranch(at pwd: String) -> String? {
+    static func gitBranch(at pwd: String) -> String? {
         var dir = pwd
         while dir != "/" {
             let headPath = (dir as NSString).appendingPathComponent(".git/HEAD")
@@ -184,6 +213,7 @@ class SidebarTabManager: ObservableObject {
 
         let selectedWindow = window.tabGroup?.selectedWindow ?? window
         let metadataStore = TabMetadataStore.shared
+        let hibernationStore = TabHibernationStore.shared
 
         let newTabs = tabWindows.map { w -> TabItem in
             let controller = w.windowController as? BaseTerminalController
@@ -192,8 +222,10 @@ class SidebarTabManager: ObservableObject {
             let sid = surface?.id
             let pwd = surface?.pwd
             let entries = sid.map { metadataStore.statusEntries(for: $0) } ?? []
-            let branch = pwd.flatMap { gitBranch(at: $0) }
+            let branch = pwd.flatMap { Self.gitBranch(at: $0) }
             let color = (w as? TerminalWindow)?.tabColor ?? .none
+            let paneCount = max(1, controller?.surfaceTree.reduce(0) { count, _ in count + 1 } ?? 1)
+            let isPinned = hibernationStore.isPinned(wid)
 
             return TabItem(
                 id: wid,
@@ -205,6 +237,8 @@ class SidebarTabManager: ObservableObject {
                 isSelected: w === selectedWindow,
                 needsAttention: attentionWindows.contains(wid) && w !== selectedWindow,
                 tabColor: color,
+                paneCount: paneCount,
+                isPinned: isPinned,
                 window: w
             )
         }
@@ -212,34 +246,99 @@ class SidebarTabManager: ObservableObject {
         if newTabs != tabs {
             tabs = newTabs
         }
+
+        let newHibernated = hibernationStore.hibernatedTabs(for: window)
+        if newHibernated != hibernatedTabs {
+            hibernatedTabs = newHibernated
+        }
     }
 
     // MARK: - Tab Actions
 
     func selectTab(_ tab: TabItem) {
+        guard let w = tab.window else { return }
         clearAttention(for: tab.id)
-        tab.window.makeKeyAndOrderFront(nil)
+        w.makeKeyAndOrderFront(nil)
     }
 
     func setTabColor(_ color: TerminalTabColor, for tab: TabItem) {
-        (tab.window as? TerminalWindow)?.tabColor = color
+        guard let w = tab.window else { return }
+        (w as? TerminalWindow)?.tabColor = color
         refresh()
     }
 
     func closeTab(_ tab: TabItem) {
-        guard let controller = tab.window.windowController as? TerminalController else { return }
+        guard let controller = tab.window?.windowController as? TerminalController else { return }
         controller.closeTab(nil)
     }
 
     func renameTab(_ tab: TabItem, to newTitle: String) {
-        guard let controller = tab.window.windowController as? BaseTerminalController else { return }
+        guard let controller = tab.window?.windowController as? BaseTerminalController else { return }
         controller.titleOverride = newTitle.isEmpty ? nil : newTitle
         refresh()
     }
 
     func promptRenameTab(_ tab: TabItem) {
-        guard let controller = tab.window.windowController as? BaseTerminalController else { return }
+        guard let controller = tab.window?.windowController as? BaseTerminalController else { return }
         controller.promptTabTitle()
+    }
+
+    // MARK: - Hibernation Actions
+
+    func hibernateTab(_ tab: TabItem) {
+        guard let w = tab.window else { return }
+        clearAttention(for: tab.id)
+        _ = TabHibernationStore.hibernateWindow(w)
+        refresh()
+    }
+
+    func hibernateOtherTabs(_ tab: TabItem) {
+        guard let window else { return }
+        let tabWindows: [NSWindow]
+        if let tabbedWindows = window.tabbedWindows, !tabbedWindows.isEmpty {
+            tabWindows = tabbedWindows
+        } else {
+            return
+        }
+        let store = TabHibernationStore.shared
+        for w in tabWindows {
+            let wid = ObjectIdentifier(w)
+            guard wid != tab.id, !store.isPinned(wid) else { continue }
+            clearAttention(for: wid)
+            _ = TabHibernationStore.hibernateWindow(w)
+        }
+        refresh()
+    }
+
+    func wakeHibernatedTab(_ hibernated: TabHibernationStore.HibernatedTab) {
+        guard let window else { return }
+        _ = TabHibernationStore.wakeTab(hibernated, in: window)
+        refresh()
+    }
+
+    func wakeAllHibernatedTabs() {
+        guard let window else { return }
+        for hibernated in hibernatedTabs {
+            _ = TabHibernationStore.wakeTab(hibernated, in: window)
+        }
+        refresh()
+    }
+
+    func discardHibernatedTab(_ hibernated: TabHibernationStore.HibernatedTab) {
+        guard let window else { return }
+        TabHibernationStore.shared.remove(id: hibernated.id, from: TabHibernationStore.groupKey(for: window))
+        refresh()
+    }
+
+    func discardAllHibernatedTabs() {
+        guard let window else { return }
+        TabHibernationStore.shared.removeAll(for: TabHibernationStore.groupKey(for: window))
+        refresh()
+    }
+
+    func togglePin(_ tab: TabItem) {
+        TabHibernationStore.shared.togglePin(tab.id)
+        refresh()
     }
 
     func closeOtherTabs(_ tab: TabItem) {
@@ -281,8 +380,9 @@ class SidebarTabManager: ObservableObject {
 
     /// Whether `w` is `tab`'s own window or shares its tab group.
     private func isOwnGroup(_ w: NSWindow, for tab: TabItem) -> Bool {
-        if w === tab.window { return true }
-        if let ownGroup = tab.window.tabGroup, let group = w.tabGroup { return group === ownGroup }
+        guard let tabWindow = tab.window else { return false }
+        if w === tabWindow { return true }
+        if let ownGroup = tabWindow.tabGroup, let group = w.tabGroup { return group === ownGroup }
         return false
     }
 
@@ -304,7 +404,7 @@ class SidebarTabManager: ObservableObject {
     /// (e.g. a drop location) the window's top-left lands there; otherwise
     /// it's offset from the window it left so the two are visibly separate.
     func moveTabToNewWindow(_ tab: TabItem, at screenPoint: NSPoint? = nil) {
-        let w = tab.window
+        guard let w = tab.window else { return }
         guard let tabGroup = w.tabGroup, tabGroup.windows.count > 1 else { return }
         // Detaching a fullscreen tab would drop it into its own fullscreen
         // space, which nobody wants.
@@ -360,7 +460,7 @@ class SidebarTabManager: ObservableObject {
 
     /// Move the tab to the end of another window's tab group and show it.
     func moveTab(_ tab: TabItem, to target: WindowTarget) {
-        let w = tab.window
+        guard let w = tab.window else { return }
         guard w !== target.window else { return }
         guard !w.styleMask.contains(.fullScreen),
               !target.window.styleMask.contains(.fullScreen) else { return }

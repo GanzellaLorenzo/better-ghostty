@@ -67,6 +67,9 @@ struct SidebarView: View {
 
     @AppStorage("SidebarShowCardBorder") private var showCardBorder: Bool = true
     @AppStorage("SidebarDimInactiveColors") private var dimInactiveColors: Bool = false
+    @AppStorage(TabHibernationStore.autoHibernateMinutesKey) private var autoHibernateMinutes: Int = 0
+
+    @State private var showSleepingSection: Bool = true
 
     /// Card frames keyed by tab ID, in the list coordinate space; a drag
     /// snapshots these as its stable geometry reference.
@@ -78,9 +81,15 @@ struct SidebarView: View {
     private static let dropSpaceName = "SidebarTabDrop"
     /// Must match the tab list's VStack spacing.
     private static let rowSpacing: CGFloat = 4
+    private static let autoHibernateOptions: [Int] = [0, 5, 15, 30, 60]
 
     var body: some View {
         VStack(spacing: 0) {
+            sidebarToolbar
+
+            Divider()
+                .opacity(0.25)
+
             tabList
 
             if let gitModel {
@@ -94,11 +103,81 @@ struct SidebarView: View {
         .background(theme.background)
     }
 
+    private var sidebarToolbar: some View {
+        HStack(spacing: 6) {
+            Text(toolbarSummary)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundColor(theme.secondaryText)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            if tabManager.tabs.count > 1 {
+                Button {
+                    if let target = tabManager.tabs.first(where: { $0.isSelected }) ?? tabManager.tabs.first {
+                        tabManager.hibernateOtherTabs(target)
+                    }
+                } label: {
+                    Image(systemName: "moon.zzz")
+                        .font(.system(size: 11))
+                        .foregroundColor(theme.secondaryText)
+                }
+                .buttonStyle(.plain)
+                .help("Hibernate other tabs (0% CPU/RAM)")
+            }
+
+            Menu {
+                autoHibernateMenuItems
+            } label: {
+                Image(systemName: "timer")
+                    .font(.system(size: 11))
+                    .foregroundColor(autoHibernateMinutes > 0 ? theme.attentionColor : theme.secondaryText)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help(autoHibernateMinutes > 0 ? "Auto-hibernate after \(autoHibernateMinutes)m idle" : "Auto-hibernate idle tabs: Off")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+    }
+
+    private var toolbarSummary: String {
+        let activeText = "\(tabManager.tabs.count) active"
+        if tabManager.hibernatedTabs.isEmpty {
+            return activeText
+        }
+        return "\(activeText) · \(tabManager.hibernatedTabs.count) sleeping"
+    }
+
+    @ViewBuilder
+    private var autoHibernateMenuItems: some View {
+        ForEach(Self.autoHibernateOptions, id: \.self) { minutes in
+            Button {
+                autoHibernateMinutes = minutes
+            } label: {
+                let label = minutes == 0 ? "Off" : "\(minutes) minutes"
+                if autoHibernateMinutes == minutes {
+                    Label(label, systemImage: "checkmark")
+                } else {
+                    Text(label)
+                }
+            }
+        }
+    }
+
     private var tabList: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Self.rowSpacing) {
                 ForEach(tabManager.tabs) { tab in
-                    SidebarTabCard(tab: tab, theme: theme, fields: fields, showCardBorder: showCardBorder, dimInactive: dimInactiveColors)
+                    SidebarTabCard(
+                        tab: tab,
+                        theme: theme,
+                        fields: fields,
+                        showCardBorder: showCardBorder,
+                        dimInactive: dimInactiveColors,
+                        canHibernate: tabManager.tabs.count > 1,
+                        onHibernate: { tabManager.hibernateTab(tab) }
+                    )
                         .contentShape(Rectangle())
                         .onTapGesture {
                             tabManager.selectTab(tab)
@@ -116,6 +195,26 @@ struct SidebarView: View {
                         .contextMenu {
                             Button("Rename Tab...") {
                                 tabManager.promptRenameTab(tab)
+                            }
+
+                            Button(tab.isPinned ? "Unpin Tab" : "Pin Tab (Prevent Auto-Hibernate)") {
+                                tabManager.togglePin(tab)
+                            }
+
+                            Divider()
+
+                            Button("Hibernate Tab (0% Idle)") {
+                                tabManager.hibernateTab(tab)
+                            }
+                            .disabled(tabManager.tabs.count <= 1)
+
+                            Button("Hibernate Other Tabs") {
+                                tabManager.hibernateOtherTabs(tab)
+                            }
+                            .disabled(tabManager.tabs.count <= 1)
+
+                            Menu("Auto-Hibernate Idle Tabs") {
+                                autoHibernateMenuItems
                             }
 
                             Divider()
@@ -175,12 +274,94 @@ struct SidebarView: View {
                             }())
                         }
                 }
+
+                if !tabManager.hibernatedTabs.isEmpty {
+                    sleepingSection
+                }
             }
             .padding(.horizontal, 8)
             .padding(.top, 8)
+            .padding(.bottom, 8)
         }
         .coordinateSpace(name: Self.dropSpaceName)
         .onPreferenceChange(SidebarRowFrameKey.self) { rowFrames = $0 }
+    }
+
+    private var sleepingSection: some View {
+        VStack(alignment: .leading, spacing: Self.rowSpacing) {
+            HStack(spacing: 4) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        showSleepingSection.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: showSleepingSection ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 8, weight: .semibold))
+                        Text("SLEEPING (\(tabManager.hibernatedTabs.count))")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("0%")
+                            .font(.system(size: 9, weight: .medium))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(theme.secondaryText.opacity(0.15))
+                            .clipShape(Capsule())
+                    }
+                    .foregroundColor(theme.secondaryText)
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Menu {
+                    Button("Wake All Tabs") {
+                        tabManager.wakeAllHibernatedTabs()
+                    }
+                    Button("Discard All Sleeping Tabs") {
+                        tabManager.discardAllHibernatedTabs()
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 10))
+                        .foregroundColor(theme.secondaryText)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
+            .padding(.horizontal, 4)
+            .padding(.top, 10)
+
+            if showSleepingSection {
+                ForEach(tabManager.hibernatedTabs) { hibernated in
+                    SidebarHibernatedCard(
+                        tab: hibernated,
+                        theme: theme,
+                        fields: fields,
+                        showCardBorder: showCardBorder,
+                        onDiscard: { tabManager.discardHibernatedTab(hibernated) }
+                    )
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        tabManager.wakeHibernatedTab(hibernated)
+                    }
+                    .contextMenu {
+                        Button("Wake Tab") {
+                            tabManager.wakeHibernatedTab(hibernated)
+                        }
+                        Button("Discard Hibernated Tab") {
+                            tabManager.discardHibernatedTab(hibernated)
+                        }
+                        Divider()
+                        Button("Wake All") {
+                            tabManager.wakeAllHibernatedTabs()
+                        }
+                        Button("Discard All") {
+                            tabManager.discardAllHibernatedTabs()
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private func rowFrameReporter(_ id: ObjectIdentifier) -> some View {
@@ -412,8 +593,11 @@ private struct SidebarTabCard: View {
     let fields: Set<SidebarField>
     var showCardBorder: Bool = true
     var dimInactive: Bool = false
+    var canHibernate: Bool = false
+    var onHibernate: () -> Void = {}
 
     @State private var hoverDirectory = false
+    @State private var isHoveringCard = false
 
     private static let cardRadius: CGFloat = 8
 
@@ -450,13 +634,33 @@ private struct SidebarTabCard: View {
                 // Title (always shown — attention dot lives here)
                 if fields.contains(.title) {
                     HStack(spacing: 6) {
+                        if tab.isPinned {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 8))
+                                .foregroundColor(theme.secondaryText)
+                        }
+
                         Text(tab.displayTitle)
                             .font(.system(size: 12, weight: tab.isSelected ? .semibold : .regular))
                             .lineLimit(1)
                             .truncationMode(.tail)
                             .foregroundColor(tab.isSelected ? theme.foreground : theme.secondaryText)
 
-                        Spacer()
+                        Spacer(minLength: 4)
+
+                        if tab.paneCount > 1 {
+                            PaneCountBadge(count: tab.paneCount, color: theme.secondaryText)
+                        }
+
+                        if isHoveringCard && canHibernate {
+                            Button(action: onHibernate) {
+                                Image(systemName: "moon.zzz")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(theme.secondaryText)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Hibernate tab (0% CPU/RAM)")
+                        }
 
                         if tab.needsAttention {
                             Circle()
@@ -545,5 +749,142 @@ private struct SidebarTabCard: View {
                 }
             }
         )
+        .onHover { hovering in
+            isHoveringCard = hovering
+        }
+    }
+}
+
+// MARK: - PaneCountBadge
+
+private struct PaneCountBadge: View {
+    let count: Int
+    let color: Color
+
+    var body: some View {
+        HStack(spacing: 2) {
+            Image(systemName: "rectangle.split.2x1")
+                .font(.system(size: 8))
+            Text("\(count)")
+                .font(.system(size: 9, weight: .medium))
+        }
+        .foregroundColor(color)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 1)
+        .background(color.opacity(0.14))
+        .clipShape(Capsule())
+    }
+}
+
+// MARK: - SidebarHibernatedCard
+
+private struct SidebarHibernatedCard: View {
+    let tab: TabHibernationStore.HibernatedTab
+    let theme: SidebarTheme
+    let fields: Set<SidebarField>
+    var showCardBorder: Bool = true
+    var onDiscard: () -> Void
+
+    @State private var isHovering = false
+
+    private static let cardRadius: CGFloat = 8
+
+    private var accentColor: Color {
+        if let nsColor = tab.tabColor.displayColor {
+            return Color(nsColor: nsColor).opacity(0.45)
+        }
+        return .clear
+    }
+
+    private var cardBorderColor: Color {
+        Color(nsColor: .separatorColor).opacity(0.22)
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            UnevenRoundedRectangle(
+                topLeadingRadius: Self.cardRadius,
+                bottomLeadingRadius: Self.cardRadius,
+                bottomTrailingRadius: 0,
+                topTrailingRadius: 0
+            )
+            .fill(accentColor)
+            .frame(width: 5)
+
+            VStack(alignment: .leading, spacing: 4) {
+                if fields.contains(.title) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "moon.zzz.fill")
+                            .font(.system(size: 9))
+                            .foregroundColor(theme.secondaryText)
+
+                        Text(tab.displayTitle)
+                            .font(.system(size: 12, weight: .regular))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .foregroundColor(theme.secondaryText)
+
+                        Spacer(minLength: 4)
+
+                        if tab.paneCount > 1 {
+                            PaneCountBadge(count: tab.paneCount, color: theme.secondaryText)
+                        }
+
+                        if isHovering {
+                            Button(action: onDiscard) {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundColor(theme.secondaryText)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Discard sleeping tab")
+                        }
+                    }
+                }
+
+                if fields.contains(.directory), let dir = tab.directoryName {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder")
+                            .font(.system(size: 9))
+                            .foregroundColor(theme.secondaryText)
+                        Text(dir)
+                            .font(.system(size: 10))
+                            .foregroundColor(theme.secondaryText)
+                            .lineLimit(1)
+                    }
+                }
+
+                if fields.contains(.gitBranch), let branch = tab.gitBranch {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 9))
+                            .foregroundColor(theme.secondaryText)
+                        Text(branch)
+                            .font(.system(size: 10))
+                            .foregroundColor(theme.secondaryText)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .padding(.vertical, 7)
+            .padding(.leading, 8)
+            .padding(.trailing, 10)
+        }
+        .opacity(isHovering ? 0.92 : 0.72)
+        .clipShape(RoundedRectangle(cornerRadius: Self.cardRadius))
+        .background(
+            RoundedRectangle(cornerRadius: Self.cardRadius)
+                .fill(isHovering ? theme.activeTabBackground.opacity(0.4) : Color.clear)
+        )
+        .overlay(
+            Group {
+                if showCardBorder {
+                    RoundedRectangle(cornerRadius: Self.cardRadius)
+                        .strokeBorder(cardBorderColor, lineWidth: 1)
+                }
+            }
+        )
+        .onHover { isHovering = $0 }
+        .help("Click to wake terminal")
     }
 }
