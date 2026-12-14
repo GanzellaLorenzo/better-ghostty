@@ -216,6 +216,18 @@ final class TabHibernationStore: ObservableObject {
         version &+= 1
     }
 
+    func clearGroup(groupId: UUID, in key: ObjectIdentifier) {
+        guard let bucket = buckets[key] else { return }
+        var changed = false
+        for i in bucket.tabs.indices where bucket.tabs[i].groupId == groupId {
+            bucket.tabs[i].groupId = nil
+            changed = true
+        }
+        if changed {
+            version &+= 1
+        }
+    }
+
     func pruneEmptyBuckets() {
         let keysToRemove = buckets.compactMap { key, bucket -> ObjectIdentifier? in
             (bucket.isOrphaned || bucket.tabs.isEmpty) ? key : nil
@@ -393,7 +405,8 @@ final class TabHibernationStore: ObservableObject {
             originalIndex: originalIndex,
             hibernatedAt: Date(),
             resumeCommands: resumeCommands,
-            resumeSummary: resumeSummary
+            resumeSummary: resumeSummary,
+            groupId: TabGroupStore.shared.groupId(forWindow: wid)
         )
 
         shared.add(hibernated, to: tabGroup, fallbackWindow: targetWindow)
@@ -464,6 +477,9 @@ final class TabHibernationStore: ObservableObject {
         guard let newWindow = controller.window else { return false }
         if let terminalWindow = newWindow as? TerminalWindow {
             terminalWindow.tabColor = hibernated.tabColor
+        }
+        if let gid = hibernated.groupId {
+            TabGroupStore.shared.assign(windowID: ObjectIdentifier(newWindow), to: gid)
         }
 
         let groupFrame = hostWindow.frame

@@ -125,6 +125,19 @@ struct SidebarView: View {
             .help("New Tab")
 
             Button {
+                let activeTab = tabManager.tabs.first(where: { $0.isSelected })
+                tabManager.promptCreateGroup(for: activeTab)
+            } label: {
+                Image(systemName: "folder.badge.plus")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(theme.secondaryText)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("New Tab Group")
+
+            Button {
                 if let target = tabManager.tabs.first(where: { $0.isSelected }) ?? tabManager.tabs.first {
                     tabManager.hibernateOtherTabs(target)
                 }
@@ -191,114 +204,38 @@ struct SidebarView: View {
         }
     }
 
+    private var groupedIDs: Set<UUID> {
+        Set(tabManager.tabGroups.map(\.id))
+    }
+
+    private var ungroupedLiveTabs: [SidebarTabManager.TabItem] {
+        let validGroups = groupedIDs
+        return tabManager.tabs.filter { tab in
+            guard let gid = tab.groupId else { return true }
+            return !validGroups.contains(gid)
+        }
+    }
+
+    private var ungroupedHibernatedTabs: [TabHibernationStore.HibernatedTab] {
+        let validGroups = groupedIDs
+        return tabManager.hibernatedTabs.filter { tab in
+            guard let gid = tab.groupId else { return true }
+            return !validGroups.contains(gid)
+        }
+    }
+
     private var tabList: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Self.rowSpacing) {
-                ForEach(tabManager.tabs) { tab in
-                    SidebarTabCard(
-                        tab: tab,
-                        theme: theme,
-                        fields: fields,
-                        showCardBorder: showCardBorder,
-                        dimInactive: dimInactiveColors,
-                        canHibernate: tabManager.tabs.count > 1,
-                        onSelect: { tabManager.selectTab(tab) },
-                        onHibernate: { tabManager.hibernateTab(tab) }
-                    )
-                        .background(rowFrameReporter(tab.id))
-                        .offset(y: offsetY(for: tab.id))
-                        .opacity(isDetached(tab.id) ? 0.35 : 1.0)
-                        .scaleEffect(isLifted(tab.id) ? 1.02 : 1.0)
-                        .shadow(
-                            color: .black.opacity(isLifted(tab.id) ? 0.25 : 0),
-                            radius: 6, y: 2
-                        )
-                        .zIndex(dragState?.id == tab.id ? 1 : 0)
-                        .gesture(dragGesture(for: tab))
-                        .contextMenu {
-                            Button("Rename Tab...") {
-                                tabManager.promptRenameTab(tab)
-                            }
-
-                            Button(tab.isPinned ? "Unpin Tab" : "Pin Tab (Prevent Auto-Hibernate)") {
-                                tabManager.togglePin(tab)
-                            }
-
-                            Divider()
-
-                            Button("Hibernate Tab (0% Idle)") {
-                                tabManager.hibernateTab(tab)
-                            }
-                            .disabled(tabManager.tabs.count <= 1)
-
-                            Button("Hibernate Other Tabs") {
-                                tabManager.hibernateOtherTabs(tab)
-                            }
-                            .disabled(tabManager.tabs.count <= 1)
-
-                            Menu("Auto-Hibernate Idle Tabs") {
-                                autoHibernateMenuItems
-                            }
-
-                            Divider()
-
-                            Menu("Tab Color") {
-                                ForEach(TerminalTabColor.allCases, id: \.self) { color in
-                                    Button {
-                                        tabManager.setTabColor(color, for: tab)
-                                    } label: {
-                                        Label {
-                                            Text(color.localizedName)
-                                        } icon: {
-                                            Image(nsImage: color.swatchImage(selected: color == tab.tabColor))
-                                        }
-                                    }
-                                }
-                            }
-
-                            Toggle("Show Tab Border", isOn: $showCardBorder)
-                            Toggle("Dim Inactive Tab Colors", isOn: $dimInactiveColors)
-
-                            Divider()
-
-                            Button("Move to New Window") {
-                                tabManager.moveTabToNewWindow(tab)
-                            }
-                            .disabled(tabManager.tabs.count <= 1)
-
-                            let windowTargets = tabManager.otherWindowTargets(for: tab)
-                            if !windowTargets.isEmpty {
-                                Menu("Move to Window") {
-                                    ForEach(windowTargets) { target in
-                                        Button(target.title) {
-                                            tabManager.moveTab(tab, to: target)
-                                        }
-                                    }
-                                }
-                            }
-
-                            Divider()
-
-                            Button("Close Tab") {
-                                tabManager.closeTab(tab)
-                            }
-
-                            Button("Close Other Tabs") {
-                                tabManager.closeOtherTabs(tab)
-                            }
-                            .disabled(tabManager.tabs.count <= 1)
-
-                            Button("Close Tabs to the Right") {
-                                tabManager.closeTabsToTheRight(of: tab)
-                            }
-                            .disabled({
-                                guard let idx = tabManager.tabs.firstIndex(where: { $0.id == tab.id }) else { return true }
-                                return idx >= tabManager.tabs.count - 1
-                            }())
-                        }
+                ForEach(tabManager.tabGroups) { group in
+                    groupSection(group)
                 }
 
-                if !tabManager.hibernatedTabs.isEmpty {
+                ForEach(ungroupedLiveTabs) { tab in
+                    tabCardRow(for: tab)
+                }
+
+                if !ungroupedHibernatedTabs.isEmpty {
                     sleepingSection
                 }
             }
@@ -308,6 +245,293 @@ struct SidebarView: View {
         }
         .coordinateSpace(name: Self.dropSpaceName)
         .onPreferenceChange(SidebarRowFrameKey.self) { rowFrames = $0 }
+    }
+
+    @ViewBuilder
+    private func groupSection(_ group: TabGroupStore.TabGroup) -> some View {
+        let liveTabs = tabManager.tabs.filter { $0.groupId == group.id }
+        let sleepingTabs = tabManager.hibernatedTabs.filter { $0.groupId == group.id }
+        let groupDotColor = group.color.displayColor.map { Color(nsColor: $0) } ?? theme.secondaryText
+
+        VStack(alignment: .leading, spacing: Self.rowSpacing) {
+            HStack(spacing: 5) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        tabManager.toggleGroupCollapse(group)
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: group.isCollapsed ? "chevron.right" : "chevron.down")
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundColor(theme.secondaryText)
+
+                        Circle()
+                            .fill(groupDotColor)
+                            .frame(width: 7, height: 7)
+
+                        Text(group.name)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(theme.foreground)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        Text(sleepingTabs.isEmpty ? "\(liveTabs.count)" : "\(liveTabs.count)·\(sleepingTabs.count)💤")
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundColor(theme.secondaryText)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(theme.secondaryText.opacity(0.14))
+                            .clipShape(Capsule())
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 4)
+
+                if !liveTabs.isEmpty && tabManager.tabs.count > 1 {
+                    Button {
+                        tabManager.hibernateGroup(group)
+                    } label: {
+                        Image(systemName: "moon.zzz")
+                            .font(.system(size: 10))
+                            .foregroundColor(theme.secondaryText)
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Hibernate group tabs (0% CPU/RAM)")
+                }
+
+                if !sleepingTabs.isEmpty {
+                    Button {
+                        tabManager.wakeGroup(group)
+                    } label: {
+                        Image(systemName: "bolt.circle")
+                            .font(.system(size: 10))
+                            .foregroundColor(theme.attentionColor)
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Wake sleeping tabs in group")
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(groupDotColor.opacity(0.10))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .contextMenu {
+                Button("Rename Group...") {
+                    tabManager.promptRenameGroup(group)
+                }
+
+                Menu("Group Color") {
+                    ForEach(TerminalTabColor.allCases.filter { $0 != .none }, id: \.self) { color in
+                        Button {
+                            tabManager.setGroupColor(color, for: group)
+                        } label: {
+                            Label {
+                                Text(color.localizedName)
+                            } icon: {
+                                Image(nsImage: color.swatchImage(selected: color == group.color))
+                            }
+                        }
+                    }
+                }
+
+                Divider()
+
+                Button("Hibernate Group Tabs") {
+                    tabManager.hibernateGroup(group)
+                }
+                .disabled(liveTabs.isEmpty || tabManager.tabs.count <= 1)
+
+                Button("Wake Group Tabs") {
+                    tabManager.wakeGroup(group)
+                }
+                .disabled(sleepingTabs.isEmpty)
+
+                Divider()
+
+                Button("Ungroup All") {
+                    tabManager.ungroupAll(in: group)
+                }
+            }
+
+            if !group.isCollapsed {
+                VStack(alignment: .leading, spacing: Self.rowSpacing) {
+                    ForEach(liveTabs) { tab in
+                        tabCardRow(for: tab)
+                    }
+                    ForEach(sleepingTabs) { hibernated in
+                        hibernatedCardRow(for: hibernated)
+                    }
+                }
+                .padding(.leading, 8)
+            }
+        }
+        .padding(.bottom, 4)
+    }
+
+    @ViewBuilder
+    private func tabCardRow(for tab: SidebarTabManager.TabItem) -> some View {
+        SidebarTabCard(
+            tab: tab,
+            theme: theme,
+            fields: fields,
+            showCardBorder: showCardBorder,
+            dimInactive: dimInactiveColors,
+            canHibernate: tabManager.tabs.count > 1,
+            onSelect: { tabManager.selectTab(tab) },
+            onHibernate: { tabManager.hibernateTab(tab) }
+        )
+        .background(rowFrameReporter(tab.id))
+        .offset(y: offsetY(for: tab.id))
+        .opacity(isDetached(tab.id) ? 0.35 : 1.0)
+        .scaleEffect(isLifted(tab.id) ? 1.02 : 1.0)
+        .shadow(
+            color: .black.opacity(isLifted(tab.id) ? 0.25 : 0),
+            radius: 6, y: 2
+        )
+        .zIndex(dragState?.id == tab.id ? 1 : 0)
+        .gesture(dragGesture(for: tab))
+        .contextMenu {
+            Button("Rename Tab...") {
+                tabManager.promptRenameTab(tab)
+            }
+
+            Button(tab.isPinned ? "Unpin Tab" : "Pin Tab (Prevent Auto-Hibernate)") {
+                tabManager.togglePin(tab)
+            }
+
+            Menu("Group") {
+                Button("New Group...") {
+                    tabManager.promptCreateGroup(for: tab)
+                }
+
+                if !tabManager.tabGroups.isEmpty {
+                    Divider()
+                    ForEach(tabManager.tabGroups) { group in
+                        Button {
+                            tabManager.assignTab(tab, toGroup: group.id)
+                        } label: {
+                            if tab.groupId == group.id {
+                                Label(group.name, systemImage: "checkmark")
+                            } else {
+                                Text(group.name)
+                            }
+                        }
+                    }
+                }
+
+                if tab.groupId != nil {
+                    Divider()
+                    Button("Remove from Group") {
+                        tabManager.ungroupTab(tab)
+                    }
+                }
+            }
+
+            Divider()
+
+            Button("Hibernate Tab (0% Idle)") {
+                tabManager.hibernateTab(tab)
+            }
+            .disabled(tabManager.tabs.count <= 1)
+
+            Button("Hibernate Other Tabs") {
+                tabManager.hibernateOtherTabs(tab)
+            }
+            .disabled(tabManager.tabs.count <= 1)
+
+            Menu("Auto-Hibernate Idle Tabs") {
+                autoHibernateMenuItems
+            }
+
+            Divider()
+
+            Menu("Tab Color") {
+                ForEach(TerminalTabColor.allCases, id: \.self) { color in
+                    Button {
+                        tabManager.setTabColor(color, for: tab)
+                    } label: {
+                        Label {
+                            Text(color.localizedName)
+                        } icon: {
+                            Image(nsImage: color.swatchImage(selected: color == tab.tabColor))
+                        }
+                    }
+                }
+            }
+
+            Toggle("Show Tab Border", isOn: $showCardBorder)
+            Toggle("Dim Inactive Tab Colors", isOn: $dimInactiveColors)
+
+            Divider()
+
+            Button("Move to New Window") {
+                tabManager.moveTabToNewWindow(tab)
+            }
+            .disabled(tabManager.tabs.count <= 1)
+
+            let windowTargets = tabManager.otherWindowTargets(for: tab)
+            if !windowTargets.isEmpty {
+                Menu("Move to Window") {
+                    ForEach(windowTargets) { target in
+                        Button(target.title) {
+                            tabManager.moveTab(tab, to: target)
+                        }
+                    }
+                }
+            }
+
+            Divider()
+
+            Button("Close Tab") {
+                tabManager.closeTab(tab)
+            }
+
+            Button("Close Other Tabs") {
+                tabManager.closeOtherTabs(tab)
+            }
+            .disabled(tabManager.tabs.count <= 1)
+
+            Button("Close Tabs to the Right") {
+                tabManager.closeTabsToTheRight(of: tab)
+            }
+            .disabled({
+                guard let idx = tabManager.tabs.firstIndex(where: { $0.id == tab.id }) else { return true }
+                return idx >= tabManager.tabs.count - 1
+            }())
+        }
+    }
+
+    @ViewBuilder
+    private func hibernatedCardRow(for hibernated: TabHibernationStore.HibernatedTab) -> some View {
+        SidebarHibernatedCard(
+            tab: hibernated,
+            theme: theme,
+            fields: fields,
+            showCardBorder: showCardBorder,
+            onWake: { tabManager.wakeHibernatedTab(hibernated) },
+            onDiscard: { tabManager.discardHibernatedTab(hibernated) }
+        )
+        .contextMenu {
+            Button("Wake Tab") {
+                tabManager.wakeHibernatedTab(hibernated)
+            }
+            Button("Discard Hibernated Tab") {
+                tabManager.discardHibernatedTab(hibernated)
+            }
+            Divider()
+            Button("Wake All") {
+                tabManager.wakeAllHibernatedTabs()
+            }
+            Button("Discard All") {
+                tabManager.discardAllHibernatedTabs()
+            }
+        }
     }
 
     private var sleepingSection: some View {
@@ -321,7 +545,7 @@ struct SidebarView: View {
                     HStack(spacing: 4) {
                         Image(systemName: showSleepingSection ? "chevron.down" : "chevron.right")
                             .font(.system(size: 8, weight: .semibold))
-                        Text("SLEEPING (\(tabManager.hibernatedTabs.count))")
+                        Text("SLEEPING (\(ungroupedHibernatedTabs.count))")
                             .font(.system(size: 10, weight: .semibold))
                         Text("0%")
                             .font(.system(size: 9, weight: .medium))
@@ -355,30 +579,8 @@ struct SidebarView: View {
             .padding(.top, 10)
 
             if showSleepingSection {
-                ForEach(tabManager.hibernatedTabs) { hibernated in
-                    SidebarHibernatedCard(
-                        tab: hibernated,
-                        theme: theme,
-                        fields: fields,
-                        showCardBorder: showCardBorder,
-                        onWake: { tabManager.wakeHibernatedTab(hibernated) },
-                        onDiscard: { tabManager.discardHibernatedTab(hibernated) }
-                    )
-                    .contextMenu {
-                        Button("Wake Tab") {
-                            tabManager.wakeHibernatedTab(hibernated)
-                        }
-                        Button("Discard Hibernated Tab") {
-                            tabManager.discardHibernatedTab(hibernated)
-                        }
-                        Divider()
-                        Button("Wake All") {
-                            tabManager.wakeAllHibernatedTabs()
-                        }
-                        Button("Discard All") {
-                            tabManager.discardAllHibernatedTabs()
-                        }
-                    }
+                ForEach(ungroupedHibernatedTabs) { hibernated in
+                    hibernatedCardRow(for: hibernated)
                 }
             }
         }

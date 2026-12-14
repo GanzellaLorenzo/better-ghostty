@@ -16,6 +16,7 @@ class SidebarTabManager: ObservableObject {
         let tabColor: TerminalTabColor
         let paneCount: Int
         let isPinned: Bool
+        let groupId: UUID?
         weak var window: NSWindow?
 
         /// The last path component of the pwd, for compact display.
@@ -39,11 +40,13 @@ class SidebarTabManager: ObservableObject {
                 && lhs.tabColor == rhs.tabColor
                 && lhs.paneCount == rhs.paneCount
                 && lhs.isPinned == rhs.isPinned
+                && lhs.groupId == rhs.groupId
         }
     }
 
     @Published var tabs: [TabItem] = []
     @Published var hibernatedTabs: [TabHibernationStore.HibernatedTab] = []
+    @Published var tabGroups: [TabGroupStore.TabGroup] = []
 
     /// True between a drop and the deferred window reorder; `refresh()`
     /// skips while set so the still-old window order can't snap the list
@@ -83,6 +86,7 @@ class SidebarTabManager: ObservableObject {
         cancellables.removeAll()
         tabs = []
         hibernatedTabs = []
+        tabGroups = []
     }
 
     private func setupObservers() {
@@ -148,8 +152,15 @@ class SidebarTabManager: ObservableObject {
         }
         observers.append(ipcNotifObserver)
 
-        // Hibernation store updates (sleep/wake/pin/discard)
+        // Hibernation & tab group store updates
         TabHibernationStore.shared.$version
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.refresh()
+            }
+            .store(in: &cancellables)
+
+        TabGroupStore.shared.$version
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.refresh()
@@ -231,6 +242,7 @@ class SidebarTabManager: ObservableObject {
         let selectedWindow = window.tabGroup?.selectedWindow ?? window
         let metadataStore = TabMetadataStore.shared
         let hibernationStore = TabHibernationStore.shared
+        let groupStore = TabGroupStore.shared
 
         let liveWindows = tabWindows.filter { !hibernationStore.isHibernating(ObjectIdentifier($0)) }
         let liveWindowIDs = Set(liveWindows.map(ObjectIdentifier.init))
@@ -247,6 +259,7 @@ class SidebarTabManager: ObservableObject {
             let color = (w as? TerminalWindow)?.tabColor ?? .none
             let paneCount = max(1, controller?.surfaceTree.reduce(0) { count, _ in count + 1 } ?? 1)
             let isPinned = hibernationStore.isPinned(wid)
+            let groupId = groupStore.groupId(forWindow: wid)
 
             return TabItem(
                 id: wid,
@@ -260,6 +273,7 @@ class SidebarTabManager: ObservableObject {
                 tabColor: color,
                 paneCount: paneCount,
                 isPinned: isPinned,
+                groupId: groupId,
                 window: w
             )
         }
@@ -271,6 +285,11 @@ class SidebarTabManager: ObservableObject {
         let newHibernated = hibernationStore.hibernatedTabs(for: window)
         if newHibernated != hibernatedTabs {
             hibernatedTabs = newHibernated
+        }
+
+        let newGroups = groupStore.groups(for: window)
+        if newGroups != tabGroups {
+            tabGroups = newGroups
         }
     }
 
@@ -364,6 +383,129 @@ class SidebarTabManager: ObservableObject {
     func togglePin(_ tab: TabItem) {
         TabHibernationStore.shared.togglePin(tab.id)
         refresh()
+    }
+
+    // MARK: - Tab Group Actions
+
+    @discardableResult
+    func createGroup(
+        name: String,
+        color: TerminalTabColor = .blue,
+        initialTab: TabItem? = nil
+    ) -> TabGroupStore.TabGroup? {
+        guard let window else { return nil }
+        let group = TabGroupStore.shared.createGroup(name: name, color: color, in: window)
+        if let initialTab {
+            TabGroupStore.shared.assign(windowID: initialTab.id, to: group.id)
+        }
+        refresh()
+        return group
+    }
+
+    func promptCreateGroup(for tab: TabItem? = nil) {
+        guard let window else { return }
+        let defaultName = tab.flatMap { $0.directoryName } ?? "Group \(tabGroups.count + 1)"
+        guard let entered = promptTextInput(
+            title: "New Tab Group",
+            message: "Name this group to organize, hibernate, or split its tabs together.",
+            placeholder: "Group name",
+            initialValue: defaultName,
+            confirmTitle: "Create Group"
+        ) else { return }
+
+        let palette: [TerminalTabColor] = [.blue, .purple, .green, .orange, .teal, .pink]
+        let color = tab?.tabColor != .none ? (tab?.tabColor ?? .blue) : palette[tabGroups.count % palette.count]
+        _ = createGroup(name: entered, color: color, initialTab: tab)
+    }
+
+    func promptRenameGroup(_ group: TabGroupStore.TabGroup) {
+        guard let window else { return }
+        guard let entered = promptTextInput(
+            title: "Rename Tab Group",
+            message: "Enter a new name for \"\(group.name)\".",
+            placeholder: "Group name",
+            initialValue: group.name,
+            confirmTitle: "Rename"
+        ) else { return }
+
+        TabGroupStore.shared.renameGroup(id: group.id, to: entered, in: window)
+        refresh()
+    }
+
+    func assignTab(_ tab: TabItem, toGroup groupId: UUID?) {
+        TabGroupStore.shared.assign(windowID: tab.id, to: groupId)
+        refresh()
+    }
+
+    func ungroupTab(_ tab: TabItem) {
+        assignTab(tab, toGroup: nil)
+    }
+
+    func toggleGroupCollapse(_ group: TabGroupStore.TabGroup) {
+        guard let window else { return }
+        TabGroupStore.shared.toggleCollapse(groupId: group.id, in: window)
+        refresh()
+    }
+
+    func setGroupColor(_ color: TerminalTabColor, for group: TabGroupStore.TabGroup) {
+        guard let window else { return }
+        TabGroupStore.shared.setGroupColor(id: group.id, to: color, in: window)
+        refresh()
+    }
+
+    func ungroupAll(in group: TabGroupStore.TabGroup) {
+        guard let window else { return }
+        TabGroupStore.shared.deleteGroup(id: group.id, in: window)
+        refresh()
+    }
+
+    func hibernateGroup(_ group: TabGroupStore.TabGroup) {
+        let groupTabs = tabs.filter { $0.groupId == group.id }
+        guard !groupTabs.isEmpty else { return }
+
+        var remainingLive = tabs.count
+        // Never hibernate the very last live tab in the window.
+        for tab in groupTabs {
+            guard remainingLive > 1, let w = tab.window else { break }
+            clearAttention(for: tab.id)
+            if TabHibernationStore.hibernateWindow(w) {
+                remainingLive -= 1
+            }
+        }
+        refresh()
+    }
+
+    func wakeGroup(_ group: TabGroupStore.TabGroup) {
+        guard let window else { return }
+        let sleepingInGroup = hibernatedTabs.filter { $0.groupId == group.id }
+        for hibernated in sleepingInGroup {
+            _ = TabHibernationStore.wakeTab(hibernated, in: window)
+        }
+        refresh()
+    }
+
+    private func promptTextInput(
+        title: String,
+        message: String,
+        placeholder: String,
+        initialValue: String,
+        confirmTitle: String
+    ) -> String? {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: confirmTitle)
+        alert.addButton(withTitle: "Cancel")
+
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        field.placeholderString = placeholder
+        field.stringValue = initialValue
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        let trimmed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     func closeOtherTabs(_ tab: TabItem) {
