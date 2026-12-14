@@ -30,7 +30,8 @@ final class TabHibernationStore: ObservableObject {
 
         /// Title with bell emoji stripped, matching `SidebarTabManager.TabItem.displayTitle`.
         var displayTitle: String {
-            let cleaned = title.hasPrefix("\u{1F514} ") ? String(title.dropFirst(3)) : title
+            let bellPrefix = "\u{1F514} "
+            let cleaned = title.hasPrefix(bellPrefix) ? String(title.dropFirst(bellPrefix.count)) : title
             return cleaned.isEmpty ? "Terminal" : cleaned
         }
     }
@@ -73,8 +74,10 @@ final class TabHibernationStore: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] notification in
-            guard let self, let w = notification.object as? TerminalWindow else { return }
-            self.markActive(windowID: ObjectIdentifier(w))
+            MainActor.assumeIsolated {
+                guard let self, let w = notification.object as? TerminalWindow else { return }
+                self.markActive(windowID: ObjectIdentifier(w))
+            }
         }
         observers.append(becomeKey)
 
@@ -83,8 +86,10 @@ final class TabHibernationStore: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] notification in
-            guard let self, let w = notification.object as? TerminalWindow else { return }
-            self.markActive(windowID: ObjectIdentifier(w))
+            MainActor.assumeIsolated {
+                guard let self, let w = notification.object as? TerminalWindow else { return }
+                self.markActive(windowID: ObjectIdentifier(w))
+            }
         }
         observers.append(resignKey)
 
@@ -93,19 +98,23 @@ final class TabHibernationStore: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] notification in
-            guard let self, let w = notification.object as? NSWindow else { return }
-            let wid = ObjectIdentifier(w)
-            self.clearWindowState(wid)
-            // Wait a runloop tick so AppKit removes the closing window from its tabGroup first.
-            DispatchQueue.main.async { [weak self] in
-                self?.pruneEmptyBuckets()
+            MainActor.assumeIsolated {
+                guard let self, let w = notification.object as? NSWindow else { return }
+                let wid = ObjectIdentifier(w)
+                self.clearWindowState(wid)
+                // Wait a runloop tick so AppKit removes the closing window from its tabGroup first.
+                DispatchQueue.main.async { [weak self] in
+                    self?.pruneEmptyBuckets()
+                }
             }
         }
         observers.append(willClose)
 
         idleTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-            guard let self, self.autoHibernateMinutes > 0 else { return }
-            self.runAutoHibernatePass()
+            MainActor.assumeIsolated {
+                guard let self, self.autoHibernateMinutes > 0 else { return }
+                self.runAutoHibernatePass()
+            }
         }
     }
 

@@ -26,7 +26,8 @@ class SidebarTabManager: ObservableObject {
 
         /// Title with bell emoji stripped (the sidebar uses its own attention indicator).
         var displayTitle: String {
-            title.hasPrefix("\u{1F514} ") ? String(title.dropFirst(3)) : title
+            let bellPrefix = "\u{1F514} "
+            return title.hasPrefix(bellPrefix) ? String(title.dropFirst(bellPrefix.count)) : title
         }
 
         static func == (lhs: TabItem, rhs: TabItem) -> Bool {
