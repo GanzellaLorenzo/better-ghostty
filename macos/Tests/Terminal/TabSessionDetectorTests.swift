@@ -173,4 +173,122 @@ struct TabSessionDetectorTests {
         #expect(TabSessionDetector.detectResumeCommandFromScreen(opencodeScreen)?.resumeCommand
                 == "opencode -s ses_abc123")
     }
+
+    @Test func openCodeDetectionIgnoresBackgroundServiceAndResolvesTabsJson() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("opencode-tabs-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let tabsURL = tempDir.appendingPathComponent("tabs.json")
+        let json = """
+        {
+          "global": {
+            "tabs": [
+              {"sessionID": "ses_global123", "title": "Global task"}
+            ]
+          },
+          "cwd": {
+            "/Users/dev/project": {
+              "tabs": [
+                {"sessionID": "ses_first111", "title": "First task"},
+                {"sessionID": "ses_second222", "title": "Refactor auth"}
+              ]
+            }
+          }
+        }
+        """
+        try json.write(to: tabsURL, atomically: true, encoding: .utf8)
+
+        let serviceProc = TabSessionDetector.ProcessArgsAndEnv(
+            executablePath: "/opt/homebrew/bin/opencode",
+            arguments: ["/opt/homebrew/bin/opencode", "serve", "--service"],
+            environment: [:]
+        )
+        #expect(TabSessionDetector.detectOpenCodeSession(
+            matchingProcesses: [(pid: 100, proc: serviceProc)],
+            pwd: "/Users/dev/project",
+            tabsURL: tabsURL
+        ) == nil)
+
+        let tuiProc = TabSessionDetector.ProcessArgsAndEnv(
+            executablePath: "/opt/homebrew/bin/opencode",
+            arguments: ["opencode", "--auto"],
+            environment: [:]
+        )
+        let matchedByTitle = TabSessionDetector.detectOpenCodeSession(
+            matchingProcesses: [(pid: 100, proc: serviceProc), (pid: 200, proc: tuiProc)],
+            pwd: "/Users/dev/project/",
+            surfaceTitle: "OC | Refactor auth",
+            tabsURL: tabsURL
+        )
+        #expect(matchedByTitle == TabSessionDetector.DetectedSession(
+            pid: 200,
+            resumeCommand: "opencode --auto -s ses_second222",
+            label: "OpenCode: Refactor auth"
+        ))
+
+        let fallbackContinue = TabSessionDetector.detectOpenCodeSession(
+            matchingProcesses: [(pid: 200, proc: tuiProc)],
+            pwd: "/Users/dev/project",
+            tabsURL: tempDir.appendingPathComponent("missing.json")
+        )
+        #expect(fallbackContinue == TabSessionDetector.DetectedSession(
+            pid: 200,
+            resumeCommand: "opencode --auto --continue",
+            label: "OpenCode"
+        ))
+
+        let explicitProc = TabSessionDetector.ProcessArgsAndEnv(
+            executablePath: "/opt/homebrew/bin/opencode",
+            arguments: ["opencode", "-s", "ses_explicit999"],
+            environment: [:]
+        )
+        let explicitResult = TabSessionDetector.detectOpenCodeSession(
+            matchingProcesses: [(pid: 201, proc: explicitProc)],
+            pwd: "/Users/dev/project",
+            tabsURL: tabsURL
+        )
+        #expect(explicitResult?.resumeCommand == "opencode -s ses_explicit999")
+    }
+
+    @Test func codexDetectionIgnoresAppServerAndSupportsPlainLaunch() {
+        let appServer = TabSessionDetector.ProcessArgsAndEnv(
+            executablePath: "/opt/homebrew/bin/codex",
+            arguments: ["codex", "app-server", "--listen", "unix://"],
+            environment: [:]
+        )
+        #expect(TabSessionDetector.detectCodexSession(
+            matchingProcesses: [(pid: 300, proc: appServer)],
+            screenText: ""
+        ) == nil)
+
+        let plainCodex = TabSessionDetector.ProcessArgsAndEnv(
+            executablePath: "/opt/homebrew/bin/codex",
+            arguments: ["codex"],
+            environment: [:]
+        )
+        #expect(TabSessionDetector.detectCodexSession(
+            matchingProcesses: [(pid: 301, proc: plainCodex)],
+            screenText: ""
+        ) == TabSessionDetector.DetectedSession(
+            pid: 301,
+            resumeCommand: "codex resume --last",
+            label: "Codex"
+        ))
+
+        let explicitCodex = TabSessionDetector.ProcessArgsAndEnv(
+            executablePath: "/opt/homebrew/bin/codex",
+            arguments: ["codex", "resume", "12345678-1234-1234-1234-123456789abc"],
+            environment: [:]
+        )
+        #expect(TabSessionDetector.detectCodexSession(
+            matchingProcesses: [(pid: 302, proc: explicitCodex)],
+            screenText: ""
+        ) == TabSessionDetector.DetectedSession(
+            pid: 302,
+            resumeCommand: "codex resume 12345678-1234-1234-1234-123456789abc",
+            label: "Codex"
+        ))
+    }
 }

@@ -29,6 +29,18 @@ enum TabSessionDetector {
         let conversationId: String?
     }
 
+    private struct OpenCodeTabsState: Decodable {
+        struct TabEntry: Decodable {
+            let sessionID: String
+            let title: String?
+        }
+        struct TabBucket: Decodable {
+            let tabs: [TabEntry]?
+        }
+        let global: TabBucket?
+        let cwd: [String: TabBucket]?
+    }
+
     private static let claudeValueFlags: Set<String> = [
         "--model", "--permission-mode", "--effort", "--add-dir",
         "--agent", "--worktree", "-w", "--settings", "--mcp-config"
@@ -51,6 +63,23 @@ enum TabSessionDetector {
     ]
     private static let agySkipValueFlags: Set<String> = [
         "--conversation", "-r", "--resume", "--prompt", "-p", "--print", "-i", "--prompt-interactive"
+    ]
+    private static let agyNonInteractiveSubcommands: Set<String> = [
+        "acp", "agent", "agents", "changelog", "conversations", "help",
+        "install", "login", "logout", "mcp", "mic-serve", "models", "plugin", "plugins"
+    ]
+
+    private static let opencodeValueFlags: Set<String> = ["--server"]
+    private static let opencodeBoolFlags: Set<String> = ["--standalone", "--auto"]
+    private static let opencodeSkipValueFlags: Set<String> = ["--session", "-s", "--prompt", "-p"]
+    private static let opencodeNonInteractiveSubcommands: Set<String> = [
+        "serve", "service", "acp", "api", "debug", "auth", "mcp", "plugin",
+        "models", "stats", "run", "session", "reload", "machine", "pair",
+        "upgrade", "update", "uninstall", "help"
+    ]
+
+    private static let codexNonInteractiveSubcommands: Set<String> = [
+        "app-server", "exec", "mcp", "login", "logout", "completion", "help"
     ]
 
     private static let validIDRegex = try! NSRegularExpression(pattern: "^[A-Za-z0-9._-]+$")
@@ -89,11 +118,19 @@ enum TabSessionDetector {
         if let agy = detectAgySession(matchingProcesses: liveProcesses, pwd: surfaceView.pwd) {
             return agy
         }
-        if let explicitCLI = detectExplicitCLISession(matchingProcesses: liveProcesses) {
-            return explicitCLI
+        if let openCode = detectOpenCodeSession(
+            matchingProcesses: liveProcesses,
+            pwd: surfaceView.pwd,
+            surfaceTitle: surfaceView.title
+        ) {
+            return openCode
         }
 
         let screenText = surfaceView.cachedScreenContents.get()
+        if let codex = detectCodexSession(matchingProcesses: liveProcesses, screenText: screenText) {
+            return codex
+        }
+
         if let fromScreen = detectResumeCommandFromScreen(screenText) {
             if let matchingPID = liveProcesses.first(where: { isAgentBinary($0.proc) })?.pid {
                 return DetectedSession(
@@ -177,7 +214,9 @@ enum TabSessionDetector {
         pwd: String?,
         historyURL: URL? = nil
     ) -> DetectedSession? {
-        guard let match = matchingProcesses.first(where: { isBinary("agy", in: $0.proc) }) else {
+        guard let match = matchingProcesses.first(where: {
+            isInteractiveBinary("agy", in: $0.proc, nonInteractiveSubcommands: agyNonInteractiveSubcommands, valueFlags: agyValueFlags)
+        }) else {
             return nil
         }
 
@@ -254,27 +293,140 @@ enum TabSessionDetector {
         return nil
     }
 
-    // MARK: - Codex / OpenCode Live Process & Screen Fallback
+    // MARK: - OpenCode & Codex Detection
 
-    private static func detectExplicitCLISession(
-        matchingProcesses: [(pid: pid_t, proc: ProcessArgsAndEnv)]
+    static func isInteractiveOpenCode(_ proc: ProcessArgsAndEnv) -> Bool {
+        guard !proc.arguments.contains("--service") else { return false }
+        return isInteractiveBinary(
+            "opencode",
+            in: proc,
+            nonInteractiveSubcommands: opencodeNonInteractiveSubcommands,
+            valueFlags: opencodeValueFlags
+        )
+    }
+
+    static func detectOpenCodeSession(
+        matchingProcesses: [(pid: pid_t, proc: ProcessArgsAndEnv)],
+        pwd: String?,
+        surfaceTitle: String? = nil,
+        tabsURL: URL? = nil
     ) -> DetectedSession? {
-        for (pid, proc) in matchingProcesses {
-            if isBinary("codex", in: proc),
-               let idx = proc.arguments.firstIndex(of: "resume"),
-               idx + 1 < proc.arguments.count {
-                let id = proc.arguments[idx + 1]
-                if isValidIdentifier(id) {
-                    return DetectedSession(pid: pid, resumeCommand: "codex resume \(id)", label: "Codex")
+        guard let match = matchingProcesses.first(where: { isInteractiveOpenCode($0.proc) }) else {
+            return nil
+        }
+
+        let explicitID = extractFlagValue(
+            from: match.proc.arguments.dropFirst(),
+            names: ["-s", "--session"]
+        )
+        let sessionID: String?
+        let title: String?
+        if let explicitID, isValidIdentifier(explicitID) {
+            sessionID = explicitID
+            title = nil
+        } else if let tab = latestOpenCodeTab(forWorkspace: pwd, surfaceTitle: surfaceTitle, tabsURL: tabsURL) {
+            sessionID = tab.sessionID
+            title = tab.title
+        } else {
+            sessionID = nil
+            title = nil
+        }
+
+        let command = buildOpenCodeResumeCommand(
+            sessionId: sessionID,
+            originalArgs: match.proc.arguments
+        )
+        let label = title.flatMap { $0.isEmpty ? nil : "OpenCode: \($0)" } ?? "OpenCode"
+        return DetectedSession(pid: match.pid, resumeCommand: command, label: label)
+    }
+
+    static func buildOpenCodeResumeCommand(sessionId: String?, originalArgs: [String]) -> String {
+        let preserved = preserveFlags(
+            from: originalArgs.dropFirst(),
+            valueFlags: opencodeValueFlags,
+            boolFlags: opencodeBoolFlags,
+            skipValueFlags: opencodeSkipValueFlags
+        )
+        var parts = ["opencode"]
+        if firstPositionalArg(in: originalArgs.dropFirst(), valueFlags: opencodeValueFlags) == "mini" {
+            parts.append("mini")
+        }
+        parts.append(contentsOf: preserved)
+        if let sessionId, isValidIdentifier(sessionId) {
+            parts.append(contentsOf: ["-s", sessionId])
+        } else {
+            parts.append("--continue")
+        }
+        return parts.joined(separator: " ")
+    }
+
+    static func latestOpenCodeTab(
+        forWorkspace pwd: String?,
+        surfaceTitle: String? = nil,
+        tabsURL: URL? = nil
+    ) -> (sessionID: String, title: String?)? {
+        let url = tabsURL ?? FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".local/state/opencode/latest/tui/tabs.json")
+        guard let data = try? Data(contentsOf: url),
+              let state = try? JSONDecoder().decode(OpenCodeTabsState.self, from: data) else {
+            return nil
+        }
+
+        let cwdEntries: [OpenCodeTabsState.TabEntry]
+        if let pwd, !pwd.isEmpty, let cwdMap = state.cwd {
+            let normalizedPWD = normalizePath(pwd)
+            cwdEntries = cwdMap.first(where: { normalizePath($0.key) == normalizedPWD })?.value.tabs ?? []
+        } else {
+            cwdEntries = []
+        }
+        let globalEntries = state.global?.tabs ?? []
+        let candidates = cwdEntries + globalEntries
+
+        if let surfaceTitle, !surfaceTitle.isEmpty {
+            let cleanedTitle = surfaceTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let exactMatch = candidates.first(where: { entry in
+                guard isValidIdentifier(entry.sessionID),
+                      let entryTitle = entry.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !entryTitle.isEmpty else {
+                    return false
                 }
-            }
-            if isBinary("opencode", in: proc),
-               let id = extractFlagValue(from: proc.arguments.dropFirst(), names: ["-s", "--session"]),
-               isValidIdentifier(id) {
-                return DetectedSession(pid: pid, resumeCommand: "opencode -s \(id)", label: "OpenCode")
+                return cleanedTitle.localizedCaseInsensitiveContains(entryTitle)
+                    || entryTitle.localizedCaseInsensitiveContains(cleanedTitle)
+            }) {
+                return (exactMatch.sessionID, exactMatch.title)
             }
         }
+
+        if let firstValid = candidates.first(where: { isValidIdentifier($0.sessionID) }) {
+            return (firstValid.sessionID, firstValid.title)
+        }
         return nil
+    }
+
+    static func detectCodexSession(
+        matchingProcesses: [(pid: pid_t, proc: ProcessArgsAndEnv)],
+        screenText: String
+    ) -> DetectedSession? {
+        guard let match = matchingProcesses.first(where: {
+            isInteractiveBinary("codex", in: $0.proc, nonInteractiveSubcommands: codexNonInteractiveSubcommands, valueFlags: [])
+        }) else {
+            return nil
+        }
+
+        if let idx = match.proc.arguments.firstIndex(of: "resume"),
+           idx + 1 < match.proc.arguments.count {
+            let id = match.proc.arguments[idx + 1]
+            if isValidIdentifier(id) {
+                return DetectedSession(pid: match.pid, resumeCommand: "codex resume \(id)", label: "Codex")
+            }
+        }
+
+        if let fromScreen = detectResumeCommandFromScreen(screenText),
+           fromScreen.resumeCommand.hasPrefix("codex resume ") {
+            return DetectedSession(pid: match.pid, resumeCommand: fromScreen.resumeCommand, label: "Codex")
+        }
+
+        return DetectedSession(pid: match.pid, resumeCommand: "codex resume --last", label: "Codex")
     }
 
     static func detectResumeCommandFromScreen(_ screenText: String) -> DetectedSession? {
@@ -471,6 +623,41 @@ enum TabSessionDetector {
         return nil
     }
 
+    private static func firstPositionalArg(
+        in args: ArraySlice<String>,
+        valueFlags: Set<String>
+    ) -> String? {
+        var i = args.startIndex
+        while i < args.endIndex {
+            let arg = args[i]
+            if arg.hasPrefix("-") {
+                if !arg.contains("="), valueFlags.contains(arg) {
+                    let next = args.index(after: i)
+                    i = next < args.endIndex ? args.index(after: next) : next
+                } else {
+                    i = args.index(after: i)
+                }
+                continue
+            }
+            return arg
+        }
+        return nil
+    }
+
+    private static func isInteractiveBinary(
+        _ name: String,
+        in proc: ProcessArgsAndEnv,
+        nonInteractiveSubcommands: Set<String>,
+        valueFlags: Set<String>
+    ) -> Bool {
+        guard isBinary(name, in: proc) else { return false }
+        if let firstPos = firstPositionalArg(in: proc.arguments.dropFirst(), valueFlags: valueFlags),
+           nonInteractiveSubcommands.contains(firstPos) {
+            return false
+        }
+        return true
+    }
+
     private static func isBinary(_ name: String, in proc: ProcessArgsAndEnv) -> Bool {
         let execName = (proc.executablePath as NSString).lastPathComponent
         let arg0Name = (proc.arguments.first.map { ($0 as NSString).lastPathComponent }) ?? ""
@@ -478,7 +665,10 @@ enum TabSessionDetector {
     }
 
     private static func isAgentBinary(_ proc: ProcessArgsAndEnv) -> Bool {
-        ["claude", "agy", "codex", "opencode"].contains { isBinary($0, in: proc) }
+        isBinary("claude", in: proc)
+            || isInteractiveBinary("agy", in: proc, nonInteractiveSubcommands: agyNonInteractiveSubcommands, valueFlags: agyValueFlags)
+            || isInteractiveOpenCode(proc)
+            || isInteractiveBinary("codex", in: proc, nonInteractiveSubcommands: codexNonInteractiveSubcommands, valueFlags: [])
     }
 
     private static func isValidIdentifier(_ value: String) -> Bool {
